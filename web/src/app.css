@@ -1,0 +1,147 @@
+:root {
+	--bg: #fff;
+	--fg: #1b1d21;
+	--muted: #646a73;
+	--line: #e3e5e8;
+	--card: #f7f8f9;
+	--accent: #2f6fde;
+	--good: #1f8a4c;
+	--mid: #b7791f;
+	--bad: #c53030;
+	font-family:
+		system-ui,
+		-apple-system,
+		'Segoe UI',
+		sans-serif;
+	font-size: 15px;
+	line-height: 1.45;
+	color: var(--fg);
+	background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #15171a;
+		--fg: #e6e8eb;
+		--muted: #9aa1ab;
+		--line: #2b2f35;
+		--card: #1c1f23;
+		--accent: #6b9cf2;
+		--good: #4cc38a;
+		--mid: #e0a645;
+		--bad: #f07171;
+	}
+}
+
+body {
+	margin: 0;
+}
+
+a {
+	color: var(--accent);
+}
+
+button,
+select,
+input[type='text'],
+input[type='search'] {
+	font: inherit;
+	color: inherit;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: 6px;
+	padding: 0.35rem 0.6rem;
+}
+
+button {
+	cursor: pointer;
+}
+
+button.primary {
+	background: var(--accent);
+	border-color: var(--accent);
+	color: #fff;
+	font-weight: 600;
+}
+
+button:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+
+table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+th,
+td {
+	text-align: left;
+	padding: 0.35rem 0.5rem;
+	border-bottom: 1px solid var(--line);
+	vertical-align: top;
+}
+
+th {
+	font-weight: 600;
+	color: var(--muted);
+	font-size: 0.85rem;
+}
+
+td.num,
+th.num {
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.muted {
+	color: var(--muted);
+}
+
+.err {
+	color: var(--bad);
+}
+
+.chip {
+	display: inline-block;
+	padding: 0.05rem 0.45rem;
+	border-radius: 999px;
+	font-size: 0.8rem;
+	border: 1px solid var(--line);
+	background: var(--card);
+	white-space: nowrap;
+}
+
+.chip.fits {
+	color: var(--good);
+	border-color: currentColor;
+}
+.chip.offload {
+	color: var(--mid);
+	border-color: currentColor;
+}
+.chip.too-big {
+	color: var(--bad);
+	border-color: currentColor;
+}
+
+.card {
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	padding: 0.8rem 1rem;
+}
+
+.row {
+	display: flex;
+	gap: 0.6rem;
+	align-items: center;
+	flex-wrap: wrap;
+}
+
+code,
+.mono {
+	font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+	font-size: 0.88em;
+}
