@@ -65,6 +65,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/items/{id}/remove", s.removeItem)
 	api.HandleFunc("POST /api/repos/{id}/model", s.setModel)
 	api.HandleFunc("GET /api/targets", s.listTargets)
+	api.HandleFunc("GET /api/tidy", s.getTidy)
+	api.HandleFunc("POST /api/tidy", s.applyTidy)
 	api.HandleFunc("POST /api/targets", s.saveTarget)
 	api.HandleFunc("POST /api/targets/{id}/delete", s.deleteTarget)
 	mux.Handle("/api/", s.auth(api))

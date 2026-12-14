@@ -189,8 +189,12 @@ func TestUnlinkKeepsBlob(t *testing.T) {
 	ctx := context.Background()
 	p := pick(t, st, "a/b", strings.Repeat("c", 40), []store.RevFile{{Path: "sub/m.gguf", URL: srv.URL + "/x", Size: int64(len(body)), SHA256: sum(body)}})
 	w.process(ctx, p)
+	sums, err := os.ReadFile(filepath.Join(root, "library", p.Dest, "SHA256SUMS"))
+	if err != nil || string(sums) != sum(body)+"  sub/m.gguf\n" {
+		t.Fatalf("SHA256SUMS: %v %q", err, sums)
+	}
 	w.Unlink(p.Dest, "sub/m.gguf", sum(body))
-	if _, err := os.Stat(filepath.Join(root, "library", "llm")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "library", p.Dest, "sub")); !os.IsNotExist(err) {
 		t.Fatalf("empty library dirs left: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "store", sum(body)[:2], sum(body))); err != nil {

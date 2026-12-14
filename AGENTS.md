@@ -11,7 +11,8 @@ verified files.
   and updates are only offered. Bytes whose hash does not match the published one never enter
   `store/`.
 - Layout under the root: `store/<first two hex>/<sha256>` (bare hash, read-only, nothing else
-  there), `library/` (hardlinks with upstream names, rebuildable), `.partial/`, `catalog.json`.
+  there), `library/` (hardlinks with upstream names plus a `SHA256SUMS` per pick, rebuildable),
+  `.partial/`, `catalog.json`.
 - The archive explains itself without the database: `catalog.json` maps every stored hash to its
   model, repo, revision and path. The database schema is relational (model, family, repo,
   revision, file, component, blob, pick, download); keep it that way, no god table.

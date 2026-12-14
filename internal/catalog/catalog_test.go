@@ -111,3 +111,22 @@ func TestGuessModel(t *testing.T) {
 		t.Errorf("Family(gpt-oss-120b) = %q", f)
 	}
 }
+
+func TestTidy(t *testing.T) {
+	// gpt-oss queued before 0.3: main safetensors plus original/ and metal/ copies
+	d := Tidy([]File{{"model-00001-of-00002.safetensors", 9}, {"original/model.safetensors", 9}, {"metal/model.bin", 9}, {"config.json", 1}})
+	if len(d) != 2 || d["original/model.safetensors"] == "" || d["metal/model.bin"] == "" {
+		t.Errorf("copies: %v", d)
+	}
+	// only a copy picked: it is the weights, keep it
+	if d := Tidy([]File{{"original/consolidated.pth", 9}, {"params.json", 1}}); len(d) != 0 {
+		t.Errorf("sole copy dropped: %v", d)
+	}
+	// bartowski: layouts for every quant, Q4_K_M picked
+	d = Tidy([]File{{"Qwen3.8-27B-Q4_K_M.gguf", 9}, {"mmproj-Qwen3.8-27B-f16.gguf", 1},
+		{"layouts/Qwen3.8-27B-Q4_K_M.tensor-types.txt", 1}, {"layouts/Qwen3.8-27B-IQ2_XXS.layout.json", 1},
+		{"layouts/Qwen3.8-27B.layout-inventory.json", 1}, {"README.md", 1}})
+	if len(d) != 1 || d["layouts/Qwen3.8-27B-IQ2_XXS.layout.json"] == "" {
+		t.Errorf("sidecars: %v", d)
+	}
+}

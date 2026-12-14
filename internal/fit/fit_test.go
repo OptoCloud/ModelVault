@@ -81,3 +81,15 @@ func TestLooksMoE(t *testing.T) {
 		}
 	}
 }
+
+func TestMarginNearTheEdge(t *testing.T) {
+	// 3060 with 64 GiB: 12 + 64 - 8 = 68 GiB usable. Olmo's 60 GiB needs 69, Gemma's 58.3 needs 67.
+	t3060 := Target{Name: "3060", VRAM: 12 << 30, RAM: 64 << 30}
+	olmo, gemma := int64(60<<30), int64(583*(1<<30)/10)
+	if v := Judge(olmo, false, 0, t3060); v != WontRun || Margin(olmo, v, t3060) >= 0 {
+		t.Fatalf("olmo: %s %d", v, Margin(olmo, v, t3060))
+	}
+	if v := Judge(gemma, false, 0, t3060); v != CPU || Margin(gemma, v, t3060) <= 0 || Margin(gemma, v, t3060) > 2<<30 {
+		t.Fatalf("gemma: %s %d", v, Margin(gemma, v, t3060))
+	}
+}

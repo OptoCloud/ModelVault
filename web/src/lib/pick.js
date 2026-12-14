@@ -21,8 +21,19 @@ export function fitOn(weightBytes, moe, active, t) {
 	return 'cpu-offload';
 }
 
+// Memory to spare (negative: short) under the limit that decided the verdict.
+export function marginOn(weightBytes, verdict, t) {
+	const need = weightBytes * HEADROOM;
+	if (verdict === 'fits') return t.vram_bytes - need;
+	if (verdict === 'n/a') return 0;
+	return t.vram_bytes + t.ram_bytes - OS_RESERVE - need;
+}
+
 export const verdicts = (weightBytes, moe, active, targets) =>
-	targets.map((t) => ({ target: t.name, verdict: fitOn(weightBytes, moe, active, t) }));
+	targets.map((t) => {
+		const verdict = fitOn(weightBytes, moe, active, t);
+		return { target: t.name, verdict, margin_bytes: marginOn(weightBytes, verdict, t) };
+	});
 
 const quick = (v) => v === 'fits' || v === 'expert-offload';
 const runs = (v) => quick(v) || v === 'cpu-offload';
@@ -71,7 +82,7 @@ const ADDON_TEXT = {
 	dflash: 'Draft head for faster generation (DFlash)',
 	eagle: 'Draft head for faster generation (EAGLE)',
 	imatrix: 'Importance matrix (only for making your own quants)',
-	engram: 'Engram module, other precisions'
+	engram: 'Engram table at another precision (each quant already carries one; swap with --ple)'
 };
 const BIG = 50 * 1024 * 1024;
 
@@ -149,9 +160,17 @@ const OTHER_RUNTIME = /(^|\/)(onnx|openvino|coreml|flax|tf|tensorflow|tflite|mlx
 const COPIES = /^(original|metal)\//i;
 const TRAINING = /(^|\/)(optimizer|training_args|scheduler\.pt|rng_state)/i;
 
-// Small files every pick wants: configs, tokenizer, licence, card.
-export function smallFiles(files) {
-	return files.filter((f) => !f.weight && f.size < 50 * 1024 * 1024).map((f) => f.path);
+// Small files every pick wants: configs, tokenizer, licence, card. Given the quant picked,
+// small files that describe other quants (bartowski's layouts/) are left out.
+export function smallFiles(files, keepQuant = '') {
+	return files
+		.filter((f) => !f.weight && f.size < 50 * 1024 * 1024)
+		.map((f) => f.path)
+		.filter((p) => {
+			if (!keepQuant) return true;
+			const q = quant(p);
+			return !q || q === keepQuant.toUpperCase();
+		});
 }
 
 // A diffusers repo often also ships the model as single files at the top (what ComfyUI and

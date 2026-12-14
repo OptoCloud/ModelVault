@@ -37,7 +37,7 @@ var AuxKinds = map[string]string{
 	"dflash":  "Draft head for faster generation (DFlash)",
 	"eagle":   "Draft head for faster generation (EAGLE)",
 	"imatrix": "Importance matrix, only for making your own quants",
-	"engram":  "Engram memory module",
+	"engram":  "Engram table at another precision; a GGUF quant already carries its own",
 }
 
 var (
@@ -315,4 +315,41 @@ func GuessModel(repo string, baseModels []string, baseRelation string, tags []st
 		}
 	}
 	return g
+}
+
+// Tidy finds picked files that the pick rules since 0.3 leave out: extra copies of the
+// weights (original/, metal/, .bin next to safetensors) when the main weights are picked too,
+// and small files describing GGUF quants other than the ones picked (bartowski's layouts/).
+// It returns the paths to drop with a reason for each.
+func Tidy(picked []File) map[string]string {
+	drop := map[string]string{}
+	comps := Classify(picked, "")
+	mainWeights := false
+	quants := map[string]bool{}
+	for _, c := range comps {
+		if c.Role == "weights" && !c.IsCopy {
+			mainWeights = true
+			if c.Format == "gguf" && c.Quant != "" {
+				quants[c.Quant] = true
+			}
+		}
+		if c.Role == "aux" && c.Quant != "" {
+			quants[c.Quant] = true
+		}
+	}
+	for _, c := range comps {
+		switch {
+		case c.IsCopy && mainWeights:
+			for _, p := range c.Paths {
+				drop[p] = "extra copy of the weights (" + strings.TrimPrefix(c.Key, "copy:") + ")"
+			}
+		case (c.Role == "config" || c.Role == "docs") && len(quants) > 0:
+			for _, p := range c.Paths {
+				if q := Quant(p); q != "" && !quants[q] {
+					drop[p] = "describes the " + q + " quant, which is not picked"
+				}
+			}
+		}
+	}
+	return drop
 }

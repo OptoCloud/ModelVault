@@ -104,7 +104,12 @@ func serve(log *slog.Logger) error {
 
 	done := make(chan struct{})
 	go func() { a.worker.Run(ctx); close(done) }()
-	go a.worker.Export(ctx)
+	go func() {
+		a.worker.Export(ctx)
+		if err := a.worker.SyncSums(ctx); err != nil {
+			log.Warn("SHA256SUMS", "err", err)
+		}
+	}()
 
 	hs := &http.Server{Addr: a.cfg.Addr, Handler: a.srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

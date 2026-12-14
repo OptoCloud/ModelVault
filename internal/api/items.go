@@ -265,14 +265,53 @@ type itemView struct {
 	*store.Pick
 	InFlight int64      `json:"in_flight"`
 	Speed    int64      `json:"speed"`
+	Phase    string     `json:"phase,omitempty"` // running: starting, checking, downloading
+	QueuePos int        `json:"queue_pos,omitempty"`
 	Summary  string     `json:"summary"`
 	Fit      fit.Result `json:"fit"`
+	// Parent is the model this repo derives from, when that is another repo; ParentArchived
+	// says whether a live pick of it exists.
+	Parent         string `json:"parent,omitempty"`
+	ParentArchived bool   `json:"parent_archived"`
 }
 
-func (s *Server) view(ctx context.Context, p *store.Pick, files []store.PickFile, targets []fit.Target) itemView {
-	v := itemView{Pick: p}
+// listContext is what one item's view needs to know about the others.
+type listContext struct {
+	targets []fit.Target
+	repos   map[string]bool // lower-case repo ids with a pick that is not cancelled
+	pos     map[int64]int   // queue position of queued picks, 1 = next
+}
+
+func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listContext, error) {
+	lc := listContext{repos: map[string]bool{}, pos: map[int64]int{}}
+	var err error
+	if lc.targets, err = s.Store.Targets(ctx); err != nil {
+		return lc, err
+	}
+	var queued []int64
+	for _, p := range picks {
+		if p.Status != "cancelled" {
+			lc.repos[strings.ToLower(p.Repo)] = true
+		}
+		if p.Status == "queued" {
+			queued = append(queued, p.ID)
+		}
+	}
+	slices.Sort(queued) // the worker takes the lowest id first
+	for i, id := range queued {
+		lc.pos[id] = i + 1
+	}
+	return lc, nil
+}
+
+func (s *Server) view(p *store.Pick, files []store.PickFile, lc listContext) itemView {
+	v := itemView{Pick: p, QueuePos: lc.pos[p.ID]}
 	if p.Status == "running" {
-		v.InFlight, v.Speed = s.Worker.Live(p.ID)
+		l := s.Worker.Live(p.ID)
+		v.InFlight, v.Speed, v.Phase = l.InFlight, l.Speed, l.Phase
+		if v.Phase == "" {
+			v.Phase = "starting"
+		}
 	}
 	cf := make([]catalog.File, len(files))
 	for i, f := range files {
@@ -284,7 +323,11 @@ func (s *Server) view(ctx context.Context, p *store.Pick, files []store.PickFile
 		if p.Model != nil {
 			moe, active = p.Model.MoE, activeShare(p.Model.ParamsTotal, p.Model.ParamsActive)
 		}
-		v.Fit = fit.Estimate(cf, moe, active, targets)
+		v.Fit = fit.Estimate(cf, moe, active, lc.targets)
+	}
+	if p.Model != nil && p.Model.Name != "" && !strings.EqualFold(p.Model.Name, p.Repo) && p.Source == "hf" {
+		v.Parent = p.Model.Name
+		v.ParentArchived = lc.repos[strings.ToLower(p.Model.Name)]
 	}
 	return v
 }
@@ -296,7 +339,7 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	targets, err := s.Store.Targets(ctx)
+	lc, err := s.listContext(ctx, picks)
 	if err != nil {
 		fail(w, 500, err)
 		return
@@ -308,7 +351,7 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, err)
 			return
 		}
-		out = append(out, s.view(ctx, p, files, targets))
+		out = append(out, s.view(p, files, lc))
 	}
 	writeJSON(w, 200, out)
 }
@@ -336,12 +379,17 @@ func (s *Server) getItem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	targets, err := s.Store.Targets(r.Context())
+	picks, err := s.Store.ListPicks(r.Context())
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, s.view(r.Context(), p, p.Files, targets))
+	lc, err := s.listContext(r.Context(), picks)
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, s.view(p, p.Files, lc))
 }
 
 // ---------------------------------------------------------------- actions
@@ -465,6 +513,7 @@ func (s *Server) editFiles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.Worker.DropPartials(ctx, p.ID, dropped)
+	s.Worker.WriteSums(ctx, p.ID)
 	s.Log.Info("edited", "item", p.ID, "repo", p.Repo, "files", len(req.Paths), "dropped", len(dropped), "by", user(r))
 	s.Worker.Wake()
 	s.Worker.Export(ctx)

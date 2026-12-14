@@ -4,7 +4,8 @@
 // Layout under the archive root:
 //
 //	store/ab/abcdef…   the bytes, named by their SHA-256, read-only; nothing else lives here
-//	library/<kind>/…   hardlinks with the upstream names, so tools can load them; rebuildable
+//	library/<kind>/…   hardlinks with the upstream names, so tools can load them, and a
+//	                   SHA256SUMS per pick for `sha256sum -c`; rebuildable
 //	.partial/          downloads in progress, named by the hash they should have
 //	catalog.json       hash to model for every finished file; the database's fallback
 package fetch
@@ -55,6 +56,7 @@ type Worker struct {
 	cancels  map[int64]context.CancelFunc
 	progress map[int64]*atomic.Int64 // bytes of the file in flight, per running pick
 	speed    map[int64]*atomic.Int64 // bytes/s, smoothed
+	phase    map[int64]*atomic.Value // what a running pick is doing: starting, checking, downloading
 	exportMu sync.Mutex
 }
 
@@ -63,6 +65,7 @@ func (w *Worker) init() {
 	w.cancels = map[int64]context.CancelFunc{}
 	w.progress = map[int64]*atomic.Int64{}
 	w.speed = map[int64]*atomic.Int64{}
+	w.phase = map[int64]*atomic.Value{}
 }
 
 func NewWorker(w *Worker) *Worker { w.init(); return w }
@@ -107,13 +110,18 @@ func (w *Worker) PartPath(f store.PickFile) string {
 	return filepath.Join(w.PartialDir(), "url-"+hex.EncodeToString(h[:12])+".part")
 }
 
-// LinkPath is the named hardlink of a pick's file in library/.
-func (w *Worker) LinkPath(dest, path string) (string, error) {
+// PickDir is a pick's folder in library/.
+func (w *Worker) PickDir(dest string) (string, error) {
 	rel, err := safepath.Rel(dest)
 	if err != nil {
 		return "", err
 	}
-	dir, err := safepath.Under(w.LibraryDir(), rel)
+	return safepath.Under(w.LibraryDir(), rel)
+}
+
+// LinkPath is the named hardlink of a pick's file in library/.
+func (w *Worker) LinkPath(dest, path string) (string, error) {
+	dir, err := w.PickDir(dest)
 	if err != nil {
 		return "", err
 	}
@@ -168,17 +176,27 @@ func (w *Worker) Stop(ctx context.Context, id int64) error {
 	return nil
 }
 
-// Live returns in-flight bytes and speed for a running pick.
-func (w *Worker) Live(id int64) (inFlight, bps int64) {
+// LiveState is what a running pick is doing right now.
+type LiveState struct {
+	InFlight int64  // bytes of the current file, verified partial bytes included
+	Speed    int64  // bytes/s
+	Phase    string // starting (connecting), checking (re-reading a partial), downloading
+}
+
+func (w *Worker) Live(id int64) LiveState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var l LiveState
 	if p, ok := w.progress[id]; ok {
-		inFlight = p.Load()
+		l.InFlight = p.Load()
 	}
 	if s, ok := w.speed[id]; ok {
-		bps = s.Load()
+		l.Speed = s.Load()
 	}
-	return
+	if ph, ok := w.phase[id]; ok {
+		l.Phase, _ = ph.Load().(string)
+	}
+	return l
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -212,9 +230,10 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) process(parent context.Context, p *store.Pick) {
 	ctx, cancel := context.WithCancel(parent)
-	prog, speed := &atomic.Int64{}, &atomic.Int64{}
+	prog, speed, phase := &atomic.Int64{}, &atomic.Int64{}, &atomic.Value{}
+	phase.Store("starting")
 	w.mu.Lock()
-	w.cancels[p.ID], w.progress[p.ID], w.speed[p.ID] = cancel, prog, speed
+	w.cancels[p.ID], w.progress[p.ID], w.speed[p.ID], w.phase[p.ID] = cancel, prog, speed, phase
 	w.mu.Unlock()
 	defer func() {
 		cancel()
@@ -222,7 +241,9 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 		delete(w.cancels, p.ID)
 		delete(w.progress, p.ID)
 		delete(w.speed, p.ID)
+		delete(w.phase, p.ID)
 		w.mu.Unlock()
+		w.WriteSums(context.Background(), p.ID)
 	}()
 
 	log := w.Log.With("item", p.ID, "repo", p.Repo, "rev", p.Revision)
@@ -238,7 +259,8 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 			continue
 		}
 		prog.Store(0)
-		sha, err := w.fetchFile(ctx, p, f, prog, speed)
+		phase.Store("starting")
+		sha, err := w.fetchFile(ctx, p, f, prog, speed, phase)
 		if ctx.Err() != nil {
 			if parent.Err() != nil { // shutting down: resume on next start
 				_ = w.Store.SetStatus(context.Background(), p.ID, "queued", "")
@@ -278,7 +300,7 @@ type permanent struct{ error }
 
 // fetchFile puts a file's bytes into the store, unless they are there already, and returns
 // their SHA-256.
-func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, f store.PickFile, prog, speed *atomic.Int64) (string, error) {
+func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, f store.PickFile, prog, speed *atomic.Int64, phase *atomic.Value) (string, error) {
 	if f.SHA256 != "" {
 		if blob, err := w.BlobPath(f.SHA256); err == nil {
 			if _, err := os.Stat(blob); err == nil {
@@ -309,7 +331,7 @@ func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, f store.PickFile,
 			case <-time.After(time.Duration(5<<a) * time.Second):
 			}
 		}
-		sha, err := w.download(ctx, p.Source, f, part, prog, speed)
+		sha, err := w.download(ctx, p.Source, f, part, prog, speed, phase)
 		if err == nil {
 			return sha, w.Put(part, sha)
 		}
@@ -446,7 +468,7 @@ func (h *hashers) check(f store.PickFile) (string, bool) {
 	return got, false // no published hash: refuse rather than archive unverified
 }
 
-func (w *Worker) download(ctx context.Context, source string, f store.PickFile, part string, prog, speed *atomic.Int64) (string, error) {
+func (w *Worker) download(ctx context.Context, source string, f store.PickFile, part string, prog, speed *atomic.Int64, phase *atomic.Value) (string, error) {
 	fh, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return "", err
@@ -464,12 +486,14 @@ func (w *Worker) download(ctx context.Context, source string, f store.PickFile, 
 		off = 0
 	}
 	h := newHashers(f)
-	if off > 0 { // resume: the bytes already here count toward the hash
-		if _, err := io.Copy(h.both, io.NewSectionReader(fh, 0, off)); err != nil {
+	if off > 0 { // resume: the bytes already here count toward the hash; minutes for a big file
+		phase.Store("checking")
+		if _, err := io.Copy(io.MultiWriter(h.both, counter{prog}), io.NewSectionReader(fh, 0, off)); err != nil {
 			return "", err
 		}
 	}
 	prog.Store(off)
+	phase.Store("starting")
 
 	if off < f.Size {
 		rctx, cancel := context.WithCancel(ctx)
@@ -512,6 +536,7 @@ func (w *Worker) download(ctx context.Context, source string, f store.PickFile, 
 		if _, err := fh.Seek(off, io.SeekStart); err != nil {
 			return "", err
 		}
+		phase.Store("downloading")
 
 		// Stall watchdog: a connection that stops sending is dropped and resumed.
 		var lastRead atomic.Int64
@@ -582,6 +607,71 @@ func (w *Worker) download(ctx context.Context, source string, f store.PickFile, 
 	return got, nil
 }
 
+// counter reports bytes passing through as progress.
+type counter struct{ n *atomic.Int64 }
+
+func (c counter) Write(b []byte) (int, error) { c.n.Add(int64(len(b))); return len(b), nil }
+
+// SumsName sits in each pick's library folder: `sha256sum -c SHA256SUMS` there checks the
+// files without the app. Hashes are the stored blobs', which for LFS files is the hash the
+// source publishes.
+const SumsName = "SHA256SUMS"
+
+// WriteSums rewrites a pick's SHA256SUMS from its finished files, or removes it when none are.
+// A repo that ships its own SHA256SUMS at the top keeps it; ours is then left out.
+func (w *Worker) WriteSums(ctx context.Context, id int64) {
+	p, err := w.Store.GetPick(ctx, id)
+	if err != nil {
+		return
+	}
+	dir, err := w.PickDir(p.Dest)
+	if err != nil {
+		return
+	}
+	target := filepath.Join(dir, SumsName)
+	var b strings.Builder
+	for _, f := range p.Files {
+		if f.Path == SumsName {
+			return
+		}
+		if f.Status == "done" && f.Blob != "" {
+			fmt.Fprintf(&b, "%s  %s\n", f.Blob, f.Path)
+		}
+	}
+	if b.Len() == 0 {
+		_ = os.Remove(target)
+		w.pruneDirs(dir)
+		return
+	}
+	if cur, err := os.ReadFile(target); err == nil && string(cur) == b.String() {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		w.Log.Warn("SHA256SUMS", "item", id, "err", err)
+		return
+	}
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err == nil {
+		err = os.Rename(tmp, target)
+	}
+	if err != nil {
+		w.Log.Warn("SHA256SUMS", "item", id, "err", err)
+	}
+}
+
+// SyncSums writes every pick's SHA256SUMS; at start, so an archive from before they existed
+// gets them, and after `relink`.
+func (w *Worker) SyncSums(ctx context.Context) error {
+	picks, err := w.Store.ListPicks(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range picks {
+		w.WriteSums(ctx, p.ID)
+	}
+	return nil
+}
+
 // Export rewrites catalog.json, the hash-to-model map that outlives the database.
 func (w *Worker) Export(ctx context.Context) {
 	w.exportMu.Lock()
@@ -621,6 +711,7 @@ func (w *Worker) Relink(ctx context.Context) (n int, err error) {
 			}
 			n++
 		}
+		w.WriteSums(ctx, p.ID)
 	}
 	return n, nil
 }

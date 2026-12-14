@@ -77,6 +77,13 @@
 			if (type === 'dataset' || (!variants.length && !standard.length)) choose('all');
 			else if (variants.length) choose(recommended.key);
 			else choose('standard');
+			// A lab's or original's full weights that run quickly nowhere are kept to have them.
+			const owner = repo.split('/')[0].toLowerCase();
+			const isOriginal = (status.data?.labs ?? []).some((l) => l.toLowerCase() === owner) || data.guess?.relation === 'original';
+			if (type === 'model' && !variants.length && isOriginal) {
+				const vs = verdicts(standardSize, moe, active, targets);
+				archiveOnly = vs.length > 0 && !vs.some((x) => x.verdict === 'fits' || x.verdict === 'expert-offload');
+			}
 		} catch (e) {
 			error = e.message;
 		} finally {
@@ -87,10 +94,10 @@
 
 	function pathsFor(c) {
 		if (c === 'all') return files.map((f) => f.path);
-		const base = smallFiles(files).filter((p) => !p.toLowerCase().endsWith('.gguf'));
+		const v = variants.find((v) => v.key === c);
+		const base = smallFiles(files, v?.label ?? '').filter((p) => !p.toLowerCase().endsWith('.gguf'));
 		const add = extras.filter((a) => addonOn[a.key]).flatMap(addonPaths);
 		if (c === 'standard') return [...base, ...standard, ...add];
-		const v = variants.find((v) => v.key === c);
 		if (!v) return base;
 		return [...base, ...v.paths, ...add];
 	}
@@ -251,7 +258,7 @@
 						</span>
 						<span class="num">{bytes(v.size)}</span>
 						<span class="runs">
-							{#each vs as x (x.target)}<span class="chip {x.verdict}" title="{x.target}: {verdictHelp[x.verdict]}">{x.target}: {verdictShort[x.verdict]}</span>{/each}
+							{#each vs as x (x.target)}<span class="chip {x.verdict}" title="{x.target}: {verdictHelp[x.verdict]}; {x.margin_bytes < 0 ? `${bytes(-x.margin_bytes)} short` : `${bytes(x.margin_bytes)} spare`}">{x.target}: {verdictShort[x.verdict]}</span>{/each}
 						</span>
 					</label>
 				{/each}
@@ -300,10 +307,14 @@
 	<div class="card bar">
 		<div class="row">
 			<strong>{bytes(pickedSize)}</strong>
-			<FitBadge {fit} />
+			{#if archiveOnly}
+				<span class="chip" title="Kept to have it, not judged against your machines (untick under Advanced)">archive</span>
+			{:else}
+				<FitBadge {fit} />
+			{/if}
 			{#if pickedSize > room}<span class="err">more than the {bytes(room)} of room left on the NAS</span>{/if}
 			<span class="spacer"></span>
-			{#if runsNowhere}
+			{#if runsNowhere && !archiveOnly}
 				<label class="err" title="Keep it in the archive even though none of your machines can run it"><input type="checkbox" bind:checked={archiveOnly} /> download anyway (archive only)</label>
 			{/if}
 			<button

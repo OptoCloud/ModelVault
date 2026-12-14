@@ -12,6 +12,35 @@
 	let notes = $state({}); // per-item action results
 	let filter = $state('current');
 	let grouped = $state(false);
+	let tidy = $state([]); // proposals from /api/tidy
+	let showTidy = $state(false);
+	let tidyPick = $state({}); // id -> { drop, archive } ticked
+	let tidyNote = $state('');
+	const phaseText = { starting: 'starting…', checking: 'checking the partial file…', downloading: 'downloading' };
+
+	async function loadTidy() {
+		try {
+			tidy = (await get('/api/tidy')) ?? [];
+			for (const t of tidy) tidyPick[t.id] ??= { drop: !!t.drop, archive: !!t.archive };
+		} catch {
+			tidy = [];
+		}
+	}
+	async function applyTidy() {
+		tidyNote = '…';
+		try {
+			const items = tidy.map((t) => ({ id: t.id, drop: !!tidyPick[t.id]?.drop, archive: !!tidyPick[t.id]?.archive }));
+			const r = await post('/api/tidy', { items });
+			tidyNote = `Dropped ${r.dropped_files} file(s), marked ${r.archived} item(s) archive only.`;
+			showTidy = false;
+			await load();
+			await loadTidy();
+			refreshStatus();
+		} catch (e) {
+			tidyNote = e.message;
+		}
+	}
+	const byId = $derived(Object.fromEntries(items.map((i) => [i.id, i])));
 	let editing = $state(null); // model correction form for the open item
 
 	async function load() {
@@ -26,6 +55,7 @@
 
 	onMount(() => {
 		load();
+		loadTidy();
 		const t = setInterval(load, 2000);
 		return () => clearInterval(t);
 	});
@@ -124,7 +154,8 @@
 		const a = items.filter(active);
 		const left = a.reduce((t, i) => t + Math.max(i.total_bytes - i.done_bytes - (i.in_flight ?? 0), 0), 0);
 		const speed = a.reduce((t, i) => t + (i.speed ?? 0), 0);
-		return { count: a.length, left, speed, eta: speed > 0 ? left / speed : 0 };
+		const phase = a.find((i) => i.status === 'running')?.phase ?? '';
+		return { count: a.length, left, speed, eta: speed > 0 ? left / speed : 0, phase };
 	});
 
 	function duration(s) {
@@ -157,10 +188,10 @@
 		if (it.source === 'hf') return `/hf?type=${hubType(it)}&repo=${encodeURIComponent(it.repo)}&ref=${it.latest_revision}`;
 		return `/civitai?id=${it.repo}`;
 	}
-	function nextCheck(it) {
-		if (!it.checked_at) return 'after it finishes';
+	function followText(it) {
+		if (!it.checked_at) return it.status === 'done' ? 'updates: first check soon' : 'updates: checked after download';
 		const s = (new Date(it.checked_at).getTime() + 6 * 3600e3 - Date.now()) / 1000;
-		return s > 60 ? `in ${duration(s)}` : 'soon';
+		return `updates checked ${ago(it.checked_at)}, next ${s > 60 ? `in ${duration(s)}` : 'soon'}`;
 	}
 </script>
 
@@ -168,8 +199,11 @@
 	<h1>Queue &amp; library</h1>
 	{#if queue.count}
 		<span class="muted">
-			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed} · about {duration(queue.eta)} at {bytes(queue.speed)}/s{/if}
+			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed}{` · about ${duration(queue.eta)} at ${bytes(queue.speed)}/s`}{:else if queue.phase}{` · ${phaseText[queue.phase]}`}{/if}
 		</span>
+	{/if}
+	{#if tidy.length}
+		<button onclick={() => (showTidy = !showTidy)} title="Bring items queued by older versions in line with today's pick rules">Tidy ({tidy.length})</button>
 	{/if}
 	<span class="spacer"></span>
 	{#if clearable.length}
@@ -188,6 +222,38 @@
 </div>
 
 {#if error}<p class="err">{error}</p>{/if}
+{#if tidyNote}<p class="muted">{tidyNote}</p>{/if}
+
+{#if showTidy}
+	<div class="card tidy">
+		<p>
+			Items queued by older versions, against today's pick rules. Nothing changes until you apply;
+			finished files are never touched.
+		</p>
+		{#each tidy as t (t.id)}
+			<div class="tidyrow">
+				<strong>{byId[t.id]?.title ?? t.repo}</strong> <span class="muted small">item {t.id}, {t.status}</span>
+				{#if t.drop}
+					<label class="small">
+						<input type="checkbox" bind:checked={tidyPick[t.id].drop} />
+						drop {Object.keys(t.drop).length} file(s), {bytes(t.drop_bytes)}
+					</label>
+					<details class="small">
+						<summary>which</summary>
+						<ul>{#each Object.entries(t.drop).sort() as [path, why] (path)}<li><code>{path}</code>: {why}</li>{/each}</ul>
+					</details>
+				{/if}
+				{#if t.archive}
+					<label class="small" title={t.archive}>
+						<input type="checkbox" bind:checked={tidyPick[t.id].archive} />
+						mark archive only <span class="muted">({t.archive})</span>
+					</label>
+				{/if}
+			</div>
+		{/each}
+		<p class="row"><button class="primary" onclick={applyTidy}>Apply ticked</button> <button onclick={() => (showTidy = false)}>Close</button></p>
+	</div>
+{/if}
 
 {#if !shown.length}
 	<p class="muted">{items.length ? 'Nothing matches the filter.' : 'Nothing queued yet. Search for something to archive.'}</p>
@@ -218,8 +284,12 @@
 					<td>
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
 						<div class="pick">{it.summary}</div>
-						{#if it.model && it.model.name !== it.repo && !grouped}
-							<div class="muted small">{relationText[it.model.relation] ?? it.model.relation} {it.model.name}</div>
+						{#if it.parent}
+							<div class="muted small">
+								{#if !grouped}{relationText[it.model.relation] ?? it.model.relation} {it.parent} ·{/if}
+								{#if it.parent_archived}<span title="The parent model is in the list too">parent archived</span>
+								{:else}parent not archived <a href="/hf?repo={encodeURIComponent(it.parent)}" title="Open the parent model with the usual pick made">add it</a>{/if}
+							</div>
 						{/if}
 						<div class="muted small">
 							<span class="chip">{it.kind}</span>
@@ -227,7 +297,7 @@
 							{#if it.owner_role !== 'community'}<span class="chip" title="{it.owner} is a known {it.owner_role}">{it.owner_role}</span>{/if}
 							{#if revHref(it)}<a class="mono" href={revHref(it)} target="_blank" rel="noreferrer noopener" title="This revision upstream">{it.revision.slice(0, 12)}</a>{:else}<span class="mono">{it.revision.slice(0, 12)}</span>{/if}
 							· {ago(it.created_at)}
-							{#if it.follow}· updates checked {it.checked_at ? ago(it.checked_at) : 'not yet'}, next {nextCheck(it)}{/if}
+							{#if it.follow}· {followText(it)}{/if}
 							{#if hasUpdate(it)}
 								· <a href={updateHref(it)}>newer revision available</a>
 							{/if}
@@ -236,19 +306,21 @@
 					<td>
 						<span class="status {it.status}">{it.status}</span>
 						{#if it.status === 'done'}<span class="verified" title="Every file matched the hash its source publishes">✓ verified</span>{/if}
-						{#if active(it) || (it.status !== 'done' && it.done_bytes > 0)}
+						{#if it.status === 'queued'}
+							<div class="muted small">#{it.queue_pos} in queue{#if it.done_bytes > 0}{` · ${(progress(it) * 100).toFixed(1)}% already here`}{/if}</div>
+						{:else if it.status === 'running' || (it.status !== 'done' && it.done_bytes > 0)}
 							<div class="prog"><span style="width:{progress(it) * 100}%"></span></div>
 							<div class="muted small">
-								{(progress(it) * 100).toFixed(1)}%{#if it.speed} · {bytes(it.speed)}/s{/if}
+								{(progress(it) * 100).toFixed(1)}%{#if it.speed}{` · ${bytes(it.speed)}/s`}{:else if it.phase && it.phase !== 'downloading'}{` · ${phaseText[it.phase]}`}{/if}
 							</div>
 						{/if}
 						{#if it.error}<div class="err small">{it.error}</div>{/if}
 					</td>
 					<td class="num">
 						{bytes(it.total_bytes)}
-						<div class="muted small">{it.file_count}{#if it.repo_files} of {it.repo_files}{/if} files</div>
+						<div class="muted small">{it.repo_files ? `${it.file_count} of ${it.repo_files} files` : `${it.file_count} files`}</div>
 					</td>
-					<td>{#if !it.archive_only}<FitBadge fit={it.fit} compact />{/if}</td>
+					<td>{#if it.archive_only}<span class="chip" title="Kept to have it, not judged against your machines">archive</span>{:else}<FitBadge fit={it.fit} compact />{/if}</td>
 					<td class="actions">
 						{#if it.source === 'hf'}<a class="button" href={editHref(it)} title="Change which files of this revision are fetched">Edit files</a>{/if}
 						{#if active(it)}
@@ -412,6 +484,20 @@
 	tr.group > td {
 		padding-top: 1rem;
 		border-bottom: 2px solid var(--line);
+	}
+	.tidy {
+		margin-bottom: 1rem;
+	}
+	.tidyrow {
+		padding: 0.4rem 0;
+		border-bottom: 1px solid var(--line);
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem 1rem;
+		align-items: baseline;
+	}
+	.tidyrow details {
+		flex-basis: 100%;
 	}
 	.model {
 		margin: 0.5rem 0;

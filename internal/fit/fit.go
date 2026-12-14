@@ -36,6 +36,9 @@ type Target struct {
 type Badge struct {
 	Target  string  `json:"target"`
 	Verdict Verdict `json:"verdict"`
+	// Margin is memory to spare (negative: short) against the limit that decided the verdict:
+	// VRAM when it fits, VRAM plus usable RAM otherwise. Near zero, the verdict is a coin toss.
+	Margin int64 `json:"margin_bytes"`
 }
 
 type Result struct {
@@ -79,6 +82,18 @@ func Judge(weights int64, moe bool, active float64, t Target) Verdict {
 	return CPU
 }
 
+// Margin is the room left (or missing) for weights under the limit that decided v.
+func Margin(weights int64, v Verdict, t Target) int64 {
+	need := int64(float64(weights) * Headroom)
+	switch v {
+	case Fits:
+		return t.VRAM - need
+	case NA:
+		return 0
+	}
+	return t.VRAM + t.RAM - OSReserve - need
+}
+
 // Weights is what has to be loaded to run a pick: the largest GGUF quant in it (picking Q4 and
 // Q8 archives both but runs one), the main non-GGUF weights, and a vision adapter. Extra copies
 // (original/, onnx/) and other add-ons are archive only.
@@ -106,7 +121,8 @@ func Estimate(files []catalog.File, moe bool, active float64, targets []Target) 
 	w := Weights(files)
 	r := Result{WeightBytes: w, EstimateBytes: int64(float64(w) * Headroom), MoE: moe}
 	for _, t := range targets {
-		r.Badges = append(r.Badges, Badge{Target: t.Name, Verdict: Judge(w, moe, active, t)})
+		v := Judge(w, moe, active, t)
+		r.Badges = append(r.Badges, Badge{Target: t.Name, Verdict: v, Margin: Margin(w, v, t)})
 	}
 	return r
 }

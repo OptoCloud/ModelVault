@@ -14,7 +14,8 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
 - **Stored once, by hash.** The bytes live in `store/ab/abcdef…`, named by their SHA-256 with no
   extension, read-only. The same file in two repos is fetched and stored once.
 - **Normal names too.** `library/<kind>/hf/<owner>/<name>@<commit>/` holds hardlinks with the
-  upstream names, for loaders; it takes no extra space and `modelvault relink` rebuilds it.
+  upstream names, for loaders, and a `SHA256SUMS` for `sha256sum -c` without the app; it takes no
+  extra space and `modelvault relink` rebuilds it.
 - **Catalogued.** A relational SQLite catalog records each file's model, family, relation to the
   original (quantized, finetune, ...), parameters, quantization and add-on kind (vision adapter,
   draft head, ...); wrong guesses can be corrected in the UI. `catalog.json` at the root mirrors
@@ -23,7 +24,10 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
 - **Resumable.** Interrupted downloads continue from `.partial/<sha256>.part`; stalls are retried.
 - **Realistic to run.** Each pick is judged on each of your machines (graphics memory and system
   RAM, set under Machines): fits, runs with mixture-of-experts experts in RAM, spills to the CPU,
-  or won't run. What runs nowhere needs an explicit "archive only".
+  or won't run, with the margin shown when it is close. What runs nowhere needs an explicit
+  "archive only"; full-precision originals that run quickly nowhere get it ticked by default.
+- **Tidy.** Items queued by older versions can be brought in line with today's pick rules (extra
+  weight copies, small files for other quants) after a preview; finished files are never touched.
 - **One entry per pick.** The same repo at the same revision is one item: **Edit files** changes
   its pick, and cancelled items can be removed, which clears their partial files. Dropping a
   finished file removes its library name; its bytes stay in the store.
