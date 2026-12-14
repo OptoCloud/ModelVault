@@ -191,27 +191,6 @@
 				(a.group?.order ?? '').localeCompare(b.group?.order ?? '') ||
 				a.id - b.id
 		);
-		const path = (i) => `library/${i.dest}`;
-		if (fmt === 'json') {
-			return JSON.stringify(
-				list.map((i) => ({
-					model: i.group?.name ?? i.title,
-					repo: i.repo,
-					source: i.source,
-					revision: i.revision,
-					status: i.status,
-					archive_only: i.archive_only,
-					files: i.file_count,
-					bytes: i.total_bytes,
-					pick: i.summary,
-					parent: i.parent || undefined,
-					path: path(i),
-					page: i.page
-				})),
-				null,
-				2
-			);
-		}
 		if (fmt === 'repos') return list.map((i) => `${i.repo}@${i.revision}`).join('\n');
 		const out = [`# Model library (${plural(list.length, 'item')}, ${bytes(list.reduce((n, i) => n + i.total_bytes, 0))})`];
 		let last = null;
@@ -229,7 +208,33 @@
 		return out.join('\n') + '\n';
 	}
 	async function copyLibrary() {
-		const text = libraryText(copyAs);
+		let text;
+		if (copyAs === 'json') {
+			// in full from the server: every file of every item shown, grouped into components
+			const shownIds = new Set(filtered.map((i) => i.id));
+			let all;
+			try {
+				all = await get('/api/library');
+			} catch (e) {
+				error = e.message;
+				return;
+			}
+			const list = all.filter((i) => shownIds.has(i.id));
+			text = JSON.stringify(
+				{
+					exported_at: new Date().toISOString(),
+					items: list.length,
+					bytes: list.reduce((n, i) => n + i.bytes, 0),
+					run: list.filter((i) => i.purpose === 'run').length,
+					archive: list.filter((i) => i.purpose === 'archive').length,
+					library: list
+				},
+				null,
+				2
+			);
+		} else {
+			text = libraryText(copyAs);
+		}
 		try {
 			await navigator.clipboard.writeText(text);
 		} catch {
@@ -313,7 +318,7 @@
 		<select bind:value={copyAs} aria-label="Copy as">
 			<option value="markdown">as Markdown</option>
 			<option value="repos">as repo@revision lines</option>
-			<option value="json">as JSON</option>
+			<option value="json">as JSON, file by file</option>
 		</select>
 	</span>
 	<label class="small"><input type="checkbox" bind:checked={grouped} /> group by model</label>
