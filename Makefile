@@ -2,7 +2,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 OUT ?= dist/modelvault-linux-amd64
 
-.PHONY: all web build test clean
+.PHONY: all web build test test-pg clean
 all: test build
 
 web:
@@ -14,6 +14,11 @@ build: web
 test:
 	go vet ./...
 	go test ./...
+
+# The same tests against a throwaway PostgreSQL (scripts/test-pg.sh makes and removes it).
+test-pg:
+	go vet ./...
+	./scripts/test-pg.sh -count=1
 
 clean:
 	rm -rf dist web/build/* web/.svelte-kit

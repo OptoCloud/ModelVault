@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -42,8 +43,10 @@ func main() {
 		err = migrateCmd(log)
 	case "relink":
 		err = relinkCmd(log)
+	case "migrate-db":
+		err = migrateDBCmd(log, os.Args[2:])
 	default:
-		err = errors.New("usage: modelvault [serve|migrate|relink|version]")
+		err = errors.New("usage: modelvault [serve|migrate|migrate-db FROM TO|relink|version]")
 	}
 	if err != nil {
 		log.Error("fatal", "err", err)
@@ -118,7 +121,7 @@ func serve(log *slog.Logger) error {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Info("listening", "addr", a.cfg.Addr, "root", a.cfg.Root, "version", version,
+	log.Info("listening", "addr", a.cfg.Addr, "root", a.cfg.Root, "db", store.Redact(a.cfg.DB), "version", version,
 		"max_fill", a.cfg.MaxFill, "no_auth", a.cfg.NoAuth)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -149,6 +152,32 @@ func migrateCmd(log *slog.Logger) error {
 	log.Info("migrate", "items", rep.Items, "moved", rep.Moved, "moved_gib", rep.Bytes>>30,
 		"already_stored", rep.Already, "missing", rep.Missing, "partials", rep.Partials)
 	return err
+}
+
+// migrateDBCmd copies the database to another one, SQLite or Postgres either way, and compares
+// them. Run it with the service stopped; the source is only read.
+func migrateDBCmd(log *slog.Logger, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: modelvault migrate-db FROM TO (each a SQLite path or a postgres:// URL; TO must be empty)")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	counts, err := store.Copy(ctx, args[0], args[1])
+	if err != nil {
+		return err
+	}
+	bad := 0
+	for _, c := range counts {
+		log.Info("table", "name", c.Table, "from", c.From, "to", c.To, "same", c.Same)
+		if !c.Same {
+			bad++
+		}
+	}
+	if bad > 0 {
+		return fmt.Errorf("%d tables differ after the copy; do not switch over", bad)
+	}
+	log.Info("migrate-db done: every table matches", "from", store.Redact(args[0]), "to", store.Redact(args[1]))
+	return nil
 }
 
 // relinkCmd rebuilds library/ from the catalog.

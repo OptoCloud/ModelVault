@@ -16,7 +16,7 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
 - **Normal names too.** `library/<kind>/hf/<owner>/<name>@<commit>/` holds hardlinks with the
   upstream names, for loaders, and a `SHA256SUMS` for `sha256sum -c` without the app; it takes no
   extra space and `modelvault relink` rebuilds it.
-- **Catalogued.** A relational SQLite catalog records each file's model, family, relation to the
+- **Catalogued.** A relational catalog (SQLite, or PostgreSQL) records each file's model, family, relation to the
   original (quantized, finetune, ...), parameters, quantization and add-on kind (vision adapter,
   draft head, ...); wrong guesses can be corrected in the UI. `catalog.json` at the root mirrors
   it, so the archive explains itself without the app.
@@ -48,7 +48,7 @@ One static binary, the UI embedded. Configuration is environment only:
 |---|---|---|
 | `MODELVAULT_ADDR` | `:8080` | listen address |
 | `MODELVAULT_ROOT` | `/srv/ai` | archive root |
-| `MODELVAULT_DB` | `/var/lib/modelvault/modelvault.db` | SQLite: queue and catalog |
+| `MODELVAULT_DB` | `/var/lib/modelvault/modelvault.db` | queue and catalog: a file path is SQLite, a `postgres://` URL is PostgreSQL |
 | `MODELVAULT_HF_TOKEN_FILE` | | file holding a Hugging Face token (read-only is enough) |
 | `MODELVAULT_CIVITAI_TOKEN_FILE` | | file holding a Civitai API key |
 | `MODELVAULT_POOL_BYTES` | filesystem size | usable size of the pool under the root (ZFS datasets report only their own size) |
@@ -61,6 +61,13 @@ One static binary, the UI embedded. Configuration is environment only:
 archive (files under their names, `MANIFEST.json` per item) to the hash store; stop the service
 first. It renames, so the store must be on the same filesystem as the old tree.
 
+**PostgreSQL.** Set `MODELVAULT_DB=postgres://user@host/db?sslmode=require` and keep the password
+out of the URL: put it in a [password file](https://www.postgresql.org/docs/current/libpq-pgpass.html)
+named by `PGPASSFILE`. The role needs only to own its database (the schema makes one collation
+and its tables). `modelvault migrate-db FROM TO` copies a database to another, SQLite or
+PostgreSQL either way, into an empty target only, then compares every table; stop the service
+first. The source is only read, so moving back is the same command reversed.
+
 ModelVault has no login of its own: put it behind a forward-auth proxy (authentik, Authelia,
 oauth2-proxy) and list only that proxy in `MODELVAULT_TRUSTED_PROXIES`. Requests from anywhere
 else are refused.
@@ -71,6 +78,7 @@ Go 1.27, Node 22.17+ and pnpm:
 
 ```sh
 make test build VERSION=v0.1.0   # dist/modelvault-linux-amd64
+make test-pg                     # the same tests on a throwaway PostgreSQL (needs its server binaries)
 ```
 
 For UI work, run the binary with `MODELVAULT_INSECURE_NO_AUTH=1` and `cd web && pnpm vite dev`;

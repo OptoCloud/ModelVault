@@ -3,16 +3,16 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/OptoCloud/ModelVault/internal/catalog"
+	"github.com/OptoCloud/ModelVault/internal/storetest"
 )
 
 func open(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	s, err := Open(storetest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestHandEditsSurviveRefresh(t *testing.T) {
 
 func TestTargets(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "t.db")
+	path := storetest.DSN(t)
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

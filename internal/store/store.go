@@ -10,16 +10,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/OptoCloud/ModelVault/internal/catalog"
 	"github.com/OptoCloud/ModelVault/internal/fit"
-
-	_ "modernc.org/sqlite"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct{ db *db }
 
 const schema = `
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -47,9 +46,9 @@ CREATE TABLE IF NOT EXISTS model (
   architecture   TEXT,
   params_total   INTEGER,
   params_active  INTEGER,
-  is_moe         INTEGER NOT NULL DEFAULT 0,
+  is_moe         BOOLEAN NOT NULL DEFAULT FALSE,
   license_id     INTEGER REFERENCES license(id),
-  edited         INTEGER NOT NULL DEFAULT 0  -- corrected by hand: guesses no longer overwrite it
+  edited         BOOLEAN NOT NULL DEFAULT FALSE  -- corrected by hand: guesses no longer overwrite it
 );
 
 -- catalog: where it is published
@@ -65,7 +64,7 @@ CREATE TABLE IF NOT EXISTS repo (
   owner_id   INTEGER NOT NULL REFERENCES org(id),
   title      TEXT NOT NULL,
   repo_type  TEXT NOT NULL CHECK (repo_type IN ('model','dataset')),
-  gated      INTEGER NOT NULL DEFAULT 0,
+  gated      BOOLEAN NOT NULL DEFAULT FALSE,
   page_url   TEXT NOT NULL,
   UNIQUE (source_id, ext_id)
 );
@@ -116,7 +115,7 @@ CREATE TABLE IF NOT EXISTS component (
   role             TEXT NOT NULL CHECK (role IN ('weights','aux','config','docs')),
   aux_kind_id      INTEGER REFERENCES aux_kind(id),
   quantization_id  INTEGER REFERENCES quantization(id),
-  is_copy          INTEGER NOT NULL DEFAULT 0,
+  is_copy          BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE (revision_id, key),
   CHECK ((role = 'aux') = (aux_kind_id IS NOT NULL))
 );
@@ -138,7 +137,7 @@ CREATE TABLE IF NOT EXISTS blob (
 CREATE TABLE IF NOT EXISTS blob_check (
   sha256      TEXT NOT NULL REFERENCES blob(sha256),
   checked_at  TEXT NOT NULL,
-  ok          INTEGER NOT NULL,
+  ok          BOOLEAN NOT NULL,
   PRIMARY KEY (sha256, checked_at)
 );
 
@@ -150,7 +149,7 @@ CREATE TABLE IF NOT EXISTS pick (
   dest          TEXT NOT NULL,            -- its library/ directory, relative
   status        TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),
   error         TEXT NOT NULL DEFAULT '',
-  archive_only  INTEGER NOT NULL DEFAULT 0,
+  archive_only  BOOLEAN NOT NULL DEFAULT FALSE,
   requested_by  TEXT NOT NULL,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
@@ -186,9 +185,10 @@ CREATE TABLE IF NOT EXISTS hardware_target (
 // ErrLegacy: the database still has ModelVault 0.3's tables and the archive its old layout.
 var ErrLegacy = errors.New("this database and archive are from ModelVault 0.3 or older: stop the service and run `modelvault migrate`")
 
-// Open opens the database for the service; a 0.3 database is refused until it is migrated.
-func Open(path string) (*Store, error) {
-	s, legacy, err := OpenAny(path)
+// Open opens the database for the service: a file path is SQLite, a postgres:// URL is
+// PostgreSQL. A 0.3 database is refused until it is migrated.
+func Open(dsn string) (*Store, error) {
+	s, legacy, err := OpenAny(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -203,31 +203,52 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// OpenAny opens any version and reports whether 0.3's tables are still there to migrate.
-func OpenAny(path string) (*Store, bool, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
+// OpenAny opens any version and reports whether 0.3's tables are still there to migrate
+// (0.3 only ever wrote SQLite).
+func OpenAny(dsn string) (*Store, bool, error) {
+	s, err := openBare(dsn)
 	if err != nil {
 		return nil, false, err
 	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
-		return nil, false, fmt.Errorf("schema: %w", err)
-	}
-	s := &Store{db: db}
 	if err := s.seed(); err != nil {
+		s.Close()
 		return nil, false, err
 	}
+	if s.db.pg {
+		return s, false, nil
+	}
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'`).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='items'`).Scan(&n); err != nil {
+		s.Close()
 		return nil, false, err
 	}
 	return s, n > 0, nil
 }
 
+// openBare opens a database and makes sure the schema is there, without seeding it.
+func openBare(dsn string) (*Store, error) {
+	d, err := openDB(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.Ping(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if _, err := d.DB.Exec(ddl(d.pg, schema)); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	return &Store{db: d}, nil
+}
+
+// Postgres says which database this store is in.
+func (s *Store) Postgres() bool { return s.db.pg }
+
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) seed() error {
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO source (name, base_url) VALUES ('hf', 'https://huggingface.co'), ('civitai', 'https://civitai.com')`); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO source (name, base_url) VALUES ('hf', 'https://huggingface.co'), ('civitai', 'https://civitai.com') ON CONFLICT DO NOTHING`); err != nil {
 		return err
 	}
 	for k, d := range catalog.AuxKinds {
@@ -243,7 +264,7 @@ func (s *Store) seed() error {
 	}
 	if n == 0 {
 		const g = int64(1 << 30)
-		if _, err := s.db.Exec(`INSERT OR IGNORE INTO hardware_target (name, vram_bytes, ram_bytes) VALUES (?,?,?), (?,?,?)`,
+		if _, err := s.db.Exec(`INSERT INTO hardware_target (name, vram_bytes, ram_bytes) VALUES (?,?,?), (?,?,?) ON CONFLICT DO NOTHING`,
 			"RTX 4090", 24*g, 64*g, "RTX 3060", 12*g, 64*g); err != nil {
 			return err
 		}
@@ -333,7 +354,7 @@ func (s *Store) SaveRevision(ctx context.Context, in RevisionInput) (int64, erro
 		if err != nil {
 			return 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO repo_tag (repo_id, tag_id) VALUES (?,?)`, repoID, tid); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_tag (repo_id, tag_id) VALUES (?,?) ON CONFLICT DO NOTHING`, repoID, tid); err != nil {
 			return 0, err
 		}
 	}
@@ -397,7 +418,7 @@ func (s *Store) SaveRevision(ctx context.Context, in RevisionInput) (int64, erro
 	return revID, tx.Commit()
 }
 
-func saveModel(ctx context.Context, tx *sql.Tx, repoID int64, g catalog.Guess) error {
+func saveModel(ctx context.Context, tx *tx, repoID int64, g catalog.Guess) error {
 	var modelID int64
 	var edited bool
 	err := tx.QueryRowContext(ctx, `SELECT id, edited FROM model WHERE name=?`, g.ModelName).Scan(&modelID, &edited)
@@ -424,9 +445,9 @@ func saveModel(ctx context.Context, tx *sql.Tx, repoID int64, g catalog.Guess) e
 		// what one repo says fills gaps; it does not overwrite what another repo said
 		if _, err := tx.ExecContext(ctx, `UPDATE model SET
 		    architecture  = COALESCE(architecture, NULLIF(?, '')),
-		    params_total  = COALESCE(params_total, NULLIF(?, 0)),
-		    params_active = COALESCE(params_active, NULLIF(?, 0)),
-		    is_moe        = MAX(is_moe, ?),
+		    params_total  = COALESCE(params_total, NULLIF(?, CAST(0 AS BIGINT))),
+		    params_active = COALESCE(params_active, NULLIF(?, CAST(0 AS BIGINT))),
+		    is_moe        = (is_moe OR ?),
 		    license_id    = COALESCE(license_id, ?)
 		  WHERE id=?`, g.Architecture, g.ParamsTotal, g.ParamsActive, g.MoE, licID, modelID); err != nil {
 			return err
@@ -477,7 +498,7 @@ func (s *Store) SetModel(ctx context.Context, repoID int64, modelName, family, r
 	  ON CONFLICT(name) DO UPDATE SET family_id=excluded.family_id RETURNING id`, famID, modelName).Scan(&modelID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE model SET params_total=NULLIF(?,0), params_active=NULLIF(?,0), is_moe=?, edited=1 WHERE id=?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE model SET params_total=NULLIF(?, CAST(0 AS BIGINT)), params_active=NULLIF(?, CAST(0 AS BIGINT)), is_moe=?, edited=TRUE WHERE id=?`,
 		paramsTotal, paramsActive, moe, modelID); err != nil {
 		return err
 	}
@@ -561,14 +582,14 @@ const pickCols = `p.id, p.revision_id, rp.id, src.name, rp.repo_type, rp.ext_id,
   p.folder, p.dest, p.status, p.error, p.archive_only, p.requested_by, p.created_at, p.updated_at, p.finished_at,
   rp.page_url, rp.gated,
   f.repo_id IS NOT NULL, COALESCE(f.ref,''), COALESCE(f.latest_ref,''), COALESCE(f.checked_at,''),
-  COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id),0),
-  COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id AND d.status='done'),0),
+  CAST(COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id),0) AS BIGINT),
+  CAST(COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id AND d.status='done'),0) AS BIGINT),
   (SELECT COUNT(*) FROM download d WHERE d.pick_id=p.id),
   (SELECT COUNT(*) FROM download d WHERE d.pick_id=p.id AND d.status='done'),
   (SELECT COUNT(*) FROM revision_file x WHERE x.revision_id=p.revision_id),
   m.id, COALESCE(m.name,''), COALESCE(fam.name,''), COALESCE(mo.name,''), COALESCE(rm.relation,''),
   COALESCE(m.architecture,''), COALESCE(lic.key,''), COALESCE(m.params_total,0), COALESCE(m.params_active,0),
-  COALESCE(m.is_moe,0), COALESCE(m.edited,0)`
+  COALESCE(m.is_moe,FALSE), COALESCE(m.edited,FALSE)`
 
 const pickFrom = ` FROM pick p
   JOIN revision r ON r.id=p.revision_id
@@ -636,7 +657,7 @@ func (s *Store) GetPick(ctx context.Context, id int64) (*Pick, error) {
 func (s *Store) PickFiles(ctx context.Context, id int64) ([]PickFile, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT d.path, rf.url, rf.size, rf.sha256, rf.git_oid, COALESCE(d.sha256,''), d.status, d.error
 	  FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path
-	  WHERE d.pick_id=? ORDER BY d.path`, id)
+	  WHERE d.pick_id=?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -649,12 +670,14 @@ func (s *Store) PickFiles(ctx context.Context, id int64) ([]PickFile, error) {
 		}
 		out = append(out, f)
 	}
+	// byte order, as SQLite gave it: Postgres would sort by the cluster's collation
+	slices.SortFunc(out, func(a, b PickFile) int { return strings.Compare(a.Path, b.Path) })
 	return out, rows.Err()
 }
 
 // RevisionFiles is every file upstream lists for a revision.
 func (s *Store) RevisionFiles(ctx context.Context, revID int64) ([]RevFile, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT path, size, sha256, git_oid, url FROM revision_file WHERE revision_id=? ORDER BY path`, revID)
+	rows, err := s.db.QueryContext(ctx, `SELECT path, size, sha256, git_oid, url FROM revision_file WHERE revision_id=?`, revID)
 	if err != nil {
 		return nil, err
 	}
@@ -667,6 +690,7 @@ func (s *Store) RevisionFiles(ctx context.Context, revID int64) ([]RevFile, erro
 		}
 		out = append(out, f)
 	}
+	slices.SortFunc(out, func(a, b RevFile) int { return strings.Compare(a.Path, b.Path) })
 	return out, rows.Err()
 }
 
@@ -690,7 +714,7 @@ func (s *Store) CreatePick(ctx context.Context, revID int64, folder, dest, by st
 	var pid int64
 	if err := tx.QueryRowContext(ctx, `INSERT INTO pick (revision_id, folder, dest, status, archive_only, requested_by, created_at, updated_at)
 	  VALUES (?,?,?,'queued',?,?,?,?) RETURNING id`, revID, folder, dest, archiveOnly, by, t, t).Scan(&pid); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+		if isUnique(err) {
 			return 0, fmt.Errorf("this revision is already in the list")
 		}
 		return 0, err
@@ -730,7 +754,7 @@ func (s *Store) SetStatus(ctx context.Context, id int64, status, msg string) err
 func (s *Store) Requeue(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE pick SET status='queued', error='', updated_at=? WHERE id=? AND status IN ('failed','cancelled','done')`, now(), id)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+		if isUnique(err) {
 			return fmt.Errorf("another item of this revision is active; edit that one")
 		}
 		return err
@@ -749,7 +773,7 @@ func (s *Store) FileDone(ctx context.Context, id int64, path, sha string, size i
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blob (sha256, size, stored_at) VALUES (?,?,?)`, sha, size, now()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO blob (sha256, size, stored_at) VALUES (?,?,?) ON CONFLICT DO NOTHING`, sha, size, now()); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE download SET status='done', error='', sha256=? WHERE pick_id=? AND path=?`, sha, id, path); err != nil {
@@ -771,7 +795,8 @@ func (s *Store) HasBlob(ctx context.Context, sha string) (bool, error) {
 }
 
 func (s *Store) AddCheck(ctx context.Context, sha string, ok bool) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO blob_check (sha256, checked_at, ok) VALUES (?,?,?)`, sha, now(), ok)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO blob_check (sha256, checked_at, ok) VALUES (?,?,?)
+	  ON CONFLICT(sha256, checked_at) DO UPDATE SET ok=excluded.ok`, sha, now(), ok)
 	return err
 }
 
@@ -846,7 +871,7 @@ func (s *Store) DeletePick(ctx context.Context, id int64) error {
 // Files whose bytes are already stored cost nothing.
 func (s *Store) PendingBytes(ctx context.Context, skip int64) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(rf.size),0) FROM download d
+	err := s.db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(rf.size),0) AS BIGINT) FROM download d
 	  JOIN pick p ON p.id=d.pick_id
 	  JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path
 	  WHERE p.status IN ('queued','running') AND d.status != 'done' AND p.id != ?

@@ -21,6 +21,7 @@ import (
 	"github.com/OptoCloud/ModelVault/internal/civitai"
 	"github.com/OptoCloud/ModelVault/internal/hf"
 	"github.com/OptoCloud/ModelVault/internal/store"
+	"github.com/OptoCloud/ModelVault/internal/storetest"
 )
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -61,7 +62,7 @@ func server(t *testing.T, blobs map[string][]byte, cut *atomic.Bool) *httptest.S
 }
 
 func newWorker(t *testing.T, root string) (*Worker, *store.Store) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(storetest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
