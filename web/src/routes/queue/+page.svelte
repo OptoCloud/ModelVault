@@ -154,7 +154,6 @@
 						: items.filter((i) => i.status === filter)
 	);
 
-	// Grouped by model: every repo of one model (original, quants, finetunes) together.
 	// Grouped by the model a repo is a form of (server-side lineage walk): originals, then
 	// quants that run them, then derivatives each followed by their own quants.
 	const groupOf = (i) => i.group?.key || `repo:${i.repo}`;
@@ -181,6 +180,70 @@
 		return g;
 	});
 	const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+	// Copy the list as shown (filter applied), always grouped by model, for pasting elsewhere.
+	let copyAs = $state('markdown');
+	let copied = $state('');
+	function libraryText(fmt) {
+		const list = [...filtered].sort(
+			(a, b) =>
+				(a.group?.name ?? a.title).localeCompare(b.group?.name ?? b.title) ||
+				(a.group?.order ?? '').localeCompare(b.group?.order ?? '') ||
+				a.id - b.id
+		);
+		const path = (i) => `library/${i.dest}`;
+		if (fmt === 'json') {
+			return JSON.stringify(
+				list.map((i) => ({
+					model: i.group?.name ?? i.title,
+					repo: i.repo,
+					source: i.source,
+					revision: i.revision,
+					status: i.status,
+					archive_only: i.archive_only,
+					files: i.file_count,
+					bytes: i.total_bytes,
+					pick: i.summary,
+					parent: i.parent || undefined,
+					path: path(i),
+					page: i.page
+				})),
+				null,
+				2
+			);
+		}
+		if (fmt === 'repos') return list.map((i) => `${i.repo}@${i.revision}`).join('\n');
+		const out = [`# Model library (${plural(list.length, 'item')}, ${bytes(list.reduce((n, i) => n + i.total_bytes, 0))})`];
+		let last = null;
+		for (const i of list) {
+			const g = i.group?.name ?? i.title;
+			if (g !== last) {
+				out.push('', `## ${g}`, '');
+				last = g;
+			}
+			const notes = [i.summary, bytes(i.total_bytes)];
+			if (i.status !== 'done') notes.push(i.status);
+			if (i.archive_only) notes.push('archive only');
+			out.push(`- [${i.repo}](${i.page}) \`${i.revision.slice(0, 12)}\`: ${notes.filter(Boolean).join(' · ')}`);
+		}
+		return out.join('\n') + '\n';
+	}
+	async function copyLibrary() {
+		const text = libraryText(copyAs);
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {
+			// no clipboard permission: fall back to a selected textarea
+			const t = document.createElement('textarea');
+			t.value = text;
+			document.body.append(t);
+			t.select();
+			document.execCommand('copy');
+			t.remove();
+		}
+		copied = `Copied ${plural(filtered.length, 'item')}`;
+		setTimeout(() => (copied = ''), 2500);
+	}
 	const TIER = ['original', 'quant', 'derivative'];
 	// a derivative's own quants sit indented under it
 	const nested = (i) => i.group?.tier === 2 && Number((i.group.order ?? '').split('|')[2] ?? 0) > 0;
@@ -245,6 +308,14 @@
 	{#if clearable.length}
 		<button onclick={clearCancelled} title="Forget cancelled items that have nothing downloaded; their partial files are cleared">Clear cancelled ({clearable.length})</button>
 	{/if}
+	<span class="copy">
+		<button onclick={copyLibrary} disabled={!filtered.length} title="Copy the items shown, grouped by model">{copied || 'Copy list'}</button>
+		<select bind:value={copyAs} aria-label="Copy as">
+			<option value="markdown">as Markdown</option>
+			<option value="repos">as repo@revision lines</option>
+			<option value="json">as JSON</option>
+		</select>
+	</span>
 	<label class="small"><input type="checkbox" bind:checked={grouped} /> group by model</label>
 	<select bind:value={filter} aria-label="Filter">
 		<option value="current">all but cancelled</option>
@@ -560,6 +631,10 @@
 		flex-wrap: wrap;
 		gap: 0.3rem 1rem;
 		align-items: baseline;
+	}
+	.copy {
+		display: inline-flex;
+		gap: 0.3rem;
 	}
 	.addon {
 		display: inline-flex;
