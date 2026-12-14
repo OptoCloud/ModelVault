@@ -1,0 +1,112 @@
+// What to download from a Hugging Face repo, in plain choices, with one recommended.
+// Mirrors the server's estimate (internal/fit): weights x 1.15 against the memory budget.
+import { quant, variantKey } from './format.js';
+
+export const HEADROOM = 1.15;
+
+export function fitOf(weightBytes, moe, budget) {
+	if (!weightBytes) return 'n/a';
+	const need = weightBytes * HEADROOM;
+	if (need <= budget) return 'fits';
+	if (moe && need <= 2 * budget) return 'offload';
+	return 'too-big';
+}
+
+// Bits per weight from a quant label: Q4_K_M 4, IQ3_XXS 3, UD-Q4_K_XL 4, BF16 16, MXFP4 4.
+export function bitsOf(label) {
+	const u = label.toUpperCase();
+	if (u.includes('F32')) return 32;
+	if (u.includes('F16')) return 16;
+	if (u.includes('MXFP4')) return 4;
+	const m = u.match(/Q(\d+)/);
+	return m ? Number(m[1]) : 0;
+}
+
+export function plainQuality(bits) {
+	if (bits >= 16) return 'Original, uncompressed';
+	if (bits >= 8) return 'Near original';
+	if (bits >= 6) return 'High quality';
+	if (bits >= 5) return 'Better';
+	if (bits >= 4) return 'Balanced';
+	if (bits >= 3) return 'Small, some quality loss';
+	if (bits >= 1) return 'Tiny, clearly worse';
+	return '';
+}
+
+const isGGUF = (p) => p.toLowerCase().endsWith('.gguf');
+const isMmproj = (p) => isGGUF(p) && p.toLowerCase().includes('mmproj');
+
+// One GGUF quant (possibly in shards) per variant, fewest bits first (size is no guide for
+// gpt-oss, whose quants are all about the same size).
+export function ggufVariants(files) {
+	const m = new Map();
+	for (const f of files) {
+		if (!isGGUF(f.path) || isMmproj(f.path)) continue;
+		const k = variantKey(f.path);
+		const label = quant(f.path) || k.split('/').pop();
+		const v = m.get(k) ?? { key: k, label, bits: bitsOf(label), paths: [], size: 0 };
+		v.paths.push(f.path);
+		v.size += f.size;
+		m.set(k, v);
+	}
+	return [...m.values()].sort((a, b) => a.bits - b.bits || a.size - b.size);
+}
+
+// The vision adapter a GGUF needs to see images: F16 if offered, else the smallest.
+export function mmproj(files) {
+	const c = files.filter((f) => isMmproj(f.path)).sort((a, b) => a.size - b.size);
+	return c.find((f) => /f16/i.test(f.path) && !/bf16/i.test(f.path)) ?? c[0] ?? null;
+}
+
+// The usual pick first; Q4_K_M is the common balance of size and quality.
+const PREFER = [/^Q4_K_M$/, /^UD-Q4_K_XL$/, /^Q4_K_XL$/, /^MXFP4/, /^IQ4_XS$/, /^Q4_K_S$/, /^Q4_0$/, /^Q5_K_M$/, /^Q6_K$/, /^Q8_0$/];
+
+export function recommendVariant(variants, extra, moe, budget) {
+	const runs = (v) => fitOf(v.size + extra, moe, budget) !== 'too-big';
+	for (const re of PREFER) {
+		const v = variants.find((v) => re.test(v.label) && runs(v));
+		if (v) return v;
+	}
+	const fitting = variants.filter(runs);
+	if (fitting.length) return fitting[fitting.length - 1];
+	return variants[0] ?? null;
+}
+
+// Copies of the same weights in other runtimes' formats: not what PyTorch / diffusers / vLLM load.
+const OTHER_RUNTIME = /(^|\/)(onnx|openvino|coreml|flax|tf|tensorflow|tflite|mlx|executorch)(\/|$)/i;
+const TRAINING = /(^|\/)(optimizer|training_args|scheduler\.pt|rng_state)/i;
+
+// Small files every pick wants: configs, tokenizer, licence, card.
+export function smallFiles(files) {
+	return files.filter((f) => !f.weight && f.size < 50 * 1024 * 1024).map((f) => f.path);
+}
+
+// A diffusers repo often also ships the model as single files at the top (what ComfyUI and
+// similar load): then those are the pick, minus LoRAs and same-size copies (SDXL's _0.9vae).
+function singleFileCheckpoint(files) {
+	if (!files.some((f) => f.path === 'model_index.json')) return null;
+	const top = files
+		.filter((f) => !f.path.includes('/') && f.path.endsWith('.safetensors') && !/lora/i.test(f.path))
+		.sort((a, b) => a.path.length - b.path.length);
+	const seen = new Set();
+	const keep = top.filter((f) => !seen.has(f.size) && seen.add(f.size));
+	return keep.length ? keep.map((f) => f.path) : null;
+}
+
+// The weights a normal loader reads: safetensors when there are any, else the PyTorch files.
+// Where both name.safetensors and name.fp16.safetensors exist, the fp16 copy is enough.
+export function standardWeights(files) {
+	const single = singleFileCheckpoint(files);
+	if (single) return single;
+	const w = files.filter((f) => f.weight && !isGGUF(f.path) && !OTHER_RUNTIME.test(f.path) && !TRAINING.test(f.path));
+	const st = w.filter((f) => f.path.endsWith('.safetensors'));
+	let pick = st.length ? st : w.filter((f) => /\.(bin|pt|pth|ckpt)$/.test(f.path));
+	const variantRe = /\.(fp16|bf16)(?=\.safetensors$)/;
+	const half = new Set(pick.filter((f) => variantRe.test(f.path)).map((f) => f.path.replace(variantRe, '')));
+	pick = pick.filter((f) => !half.has(f.path));
+	// Mistral ships consolidated.safetensors next to the sharded model-*.safetensors.
+	if (pick.some((f) => /(^|\/)model[^/]*\.safetensors$/.test(f.path))) {
+		pick = pick.filter((f) => !/(^|\/)consolidated[^/]*\.safetensors$/.test(f.path));
+	}
+	return pick.map((f) => f.path);
+}

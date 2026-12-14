@@ -1,9 +1,13 @@
 # ModelVault
 
 A self-hosted web app for archiving AI model files you choose: search Hugging Face (models and
-datasets) and Civitai, tick the exact files you want (one GGUF quant, one checkpoint), and queue
-them. ModelVault downloads them as plain files you can point llama.cpp, ComfyUI or anything else
-at directly.
+datasets) and Civitai, pick what to download, and ModelVault fetches it as plain files you can
+point llama.cpp, ComfyUI or anything else at directly.
+
+- **One choice.** A model page offers its sizes in plain words (Balanced, High quality, ...) with
+  the usual one that runs on your budget already picked: Q4_K_M for GGUF, the single-file
+  checkpoint for diffusers repos, safetensors without duplicate formats otherwise. Single files,
+  the folder, updates and the revision sit under Advanced.
 
 - **Verified.** Every file is checked against the SHA-256 (or git blob id) its source publishes
   before it takes its final name. A **Verify** button re-reads the archive later.

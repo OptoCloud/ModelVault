@@ -31,15 +31,16 @@ export function ago(iso) {
 }
 
 export const verdictLabel = {
-	fits: 'fits budget',
-	offload: 'fits with CPU offload (MoE)',
-	'too-big': 'over budget',
+	fits: 'runs here',
+	offload: 'runs, partly on CPU (slower)',
+	'too-big': 'too big to run here',
 	'n/a': 'no weights'
 };
 
 // GGUF quant label from a file name: Qwen-Q4_K_M-00001-of-00002.gguf -> Q4_K_M
 export function quant(path) {
-	const m = path.match(/(?:^|[-_.])((?:I?Q\d+_[A-Z0-9_]+|I?Q\d+|F16|BF16|F32|MXFP4|UD-[A-Z0-9_]+))(?:[-_.]|$)/i);
+	const name = path.slice(path.lastIndexOf('/') + 1); // Q4_K_M/x-Q4_K_M-00001-of-00002.gguf
+	const m = name.match(/(?:^|[-_.])((?:I?Q\d+_[A-Z0-9_]+|I?Q\d+|F16|BF16|F32|MXFP4|UD-[A-Z0-9_]+))(?:[-_.]|$)/i);
 	return m ? m[1].toUpperCase() : '';
 }
 

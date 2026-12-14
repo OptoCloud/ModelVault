@@ -128,7 +128,7 @@
 			</label>
 			<label title="Check for newer versions every 6 h; fetching them stays your call"><input type="checkbox" bind:checked={follow} /> follow</label>
 			<button class="primary" onclick={queue} disabled={queuing || picked.size === 0 || pickedSize > room}>
-				{queuing ? 'Queuing…' : 'Queue download'}
+				{queuing ? 'Starting…' : 'Download'}
 			</button>
 		</div>
 		{#if queueError}<p class="err">{queueError}</p>{/if}
