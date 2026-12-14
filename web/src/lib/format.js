@@ -31,9 +31,9 @@ export function ago(iso) {
 }
 
 export const verdictLabel = {
-	fits: 'runs here',
-	offload: 'runs, partly on CPU (slower)',
-	'too-big': 'too big to run here',
+	fits: 'fits budget',
+	offload: 'fits budget with CPU spill (slower)',
+	'too-big': 'over budget',
 	'n/a': 'no weights'
 };
 

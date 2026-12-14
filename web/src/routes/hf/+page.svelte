@@ -169,7 +169,7 @@
 		{#if variants.length}
 			<p class="muted">
 				This model comes in several sizes. Smaller ones need less memory and are a little less accurate.
-				The recommended one is the usual choice that runs within your {bytes(budget)}.
+				The recommended one is the usual choice that fits your {bytes(budget)} memory budget.
 			</p>
 			<div class="options">
 				{#each [...variants].reverse() as v (v.key)}
