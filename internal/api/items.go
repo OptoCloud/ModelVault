@@ -273,6 +273,8 @@ type itemView struct {
 	// says whether a live pick of it exists.
 	Parent         string `json:"parent,omitempty"`
 	ParentArchived bool   `json:"parent_archived"`
+	// Group is the model this repo is a form of, for grouping the queue by model.
+	Group catalog.Group `json:"group"`
 }
 
 // listContext is what one item's view needs to know about the others.
@@ -280,16 +282,36 @@ type listContext struct {
 	targets []fit.Target
 	repos   map[string]bool // lower-case repo ids with a pick that is not cancelled
 	pos     map[int64]int   // queue position of queued picks, 1 = next
+	groups  map[string]catalog.Group
+	files   map[int64][]store.PickFile
 }
 
 func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listContext, error) {
-	lc := listContext{repos: map[string]bool{}, pos: map[int64]int{}}
+	lc := listContext{repos: map[string]bool{}, pos: map[int64]int{}, files: map[int64][]store.PickFile{}}
 	var err error
 	if lc.targets, err = s.Store.Targets(ctx); err != nil {
 		return lc, err
 	}
+	var lineage []catalog.Lineage
+	seen := map[string]bool{}
 	var queued []int64
 	for _, p := range picks {
+		files, err := s.Store.PickFiles(ctx, p.ID)
+		if err != nil {
+			return lc, err
+		}
+		lc.files[p.ID] = files
+		if k := strings.ToLower(p.Repo); !seen[k] && p.Source == "hf" {
+			seen[k] = true
+			l := catalog.Lineage{Repo: p.Repo, OwnerRole: p.OwnerRole}
+			if p.Model != nil {
+				l.Parent, l.Relation = p.Model.Name, p.Model.Relation
+			}
+			l.GGUF = slices.ContainsFunc(files, func(f store.PickFile) bool {
+				return catalog.Format(f.Path) == "gguf" && catalog.IsWeight(f.Path) && catalog.AuxKind(f.Path) == ""
+			})
+			lineage = append(lineage, l)
+		}
 		if p.Status != "cancelled" {
 			lc.repos[strings.ToLower(p.Repo)] = true
 		}
@@ -301,6 +323,7 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 	for i, id := range queued {
 		lc.pos[id] = i + 1
 	}
+	lc.groups = catalog.Groups(lineage)
 	return lc, nil
 }
 
@@ -325,6 +348,11 @@ func (s *Server) view(p *store.Pick, files []store.PickFile, lc listContext) ite
 		}
 		v.Fit = fit.Estimate(cf, moe, active, lc.targets)
 	}
+	if g, ok := lc.groups[strings.ToLower(p.Repo)]; ok {
+		v.Group = g
+	} else {
+		v.Group = catalog.Group{Key: "repo:" + strings.ToLower(p.Repo), Name: p.Title, Order: "1|" + strings.ToLower(p.Repo)}
+	}
 	if p.Model != nil && p.Model.Name != "" && !strings.EqualFold(p.Model.Name, p.Repo) && p.Source == "hf" {
 		v.Parent = p.Model.Name
 		v.ParentArchived = lc.repos[strings.ToLower(p.Model.Name)]
@@ -346,12 +374,7 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]itemView, 0, len(picks))
 	for _, p := range picks {
-		files, err := s.Store.PickFiles(ctx, p.ID)
-		if err != nil {
-			fail(w, 500, err)
-			return
-		}
-		out = append(out, s.view(p, files, lc))
+		out = append(out, s.view(p, lc.files[p.ID], lc))
 	}
 	writeJSON(w, 200, out)
 }

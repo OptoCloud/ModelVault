@@ -26,8 +26,13 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
   RAM, set under Machines): fits, runs with mixture-of-experts experts in RAM, spills to the CPU,
   or won't run, with the margin shown when it is close. What runs nowhere needs an explicit
   "archive only"; full-precision originals that run quickly nowhere get it ticked by default.
-- **Tidy.** Items queued by older versions can be brought in line with today's pick rules (extra
-  weight copies, small files for other quants) after a preview; finished files are never touched.
+- **Tidy.** Items queued by older versions can be brought in line with today's pick rules after a
+  preview: extra weight copies and small files for other quants dropped, add-ons the repo offers
+  and the pick lacks added, archive only for originals that run nowhere quickly and for
+  derivative full weights whose GGUF is held. Any proposal can be dismissed for good; finished
+  files are never dropped.
+- **Grouped by model.** The queue can group every form of one model (instruct, QAT, FP8, GGUF,
+  derivatives and their quants) under the model's name, following each repo's lineage.
 - **One entry per pick.** The same repo at the same revision is one item: **Edit files** changes
   its pick, and cancelled items can be removed, which clears their partial files. Dropping a
   finished file removes its library name; its bytes stay in the store.

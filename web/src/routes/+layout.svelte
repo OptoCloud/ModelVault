@@ -44,6 +44,12 @@
 	{/if}
 </header>
 
+{#if status.updated}
+	<div class="updated">
+		ModelVault was updated to {s?.version}. <button onclick={() => location.reload()}>Reload</button> to use the new version.
+	</div>
+{/if}
+
 <main>
 	{@render children()}
 </main>
@@ -109,6 +115,11 @@
 	}
 	.machines {
 		color: inherit;
+	}
+	.updated {
+		padding: 0.5rem 1.2rem;
+		background: color-mix(in srgb, var(--accent) 15%, transparent);
+		border-bottom: 1px solid var(--accent);
 	}
 	main {
 		padding: 1rem 1.2rem 3rem;

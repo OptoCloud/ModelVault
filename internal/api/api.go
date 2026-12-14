@@ -34,6 +34,7 @@ type Server struct {
 	Civitai *civitai.Client
 	UI      fs.FS
 	Log     *slog.Logger
+	Version string // shown in status, so an open page notices an update
 }
 
 type ctxKey struct{}
@@ -197,7 +198,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"user": user(r), "space": u, "pending_bytes": pending, "targets": targets,
 		"kinds": Kinds, "hf_token": s.HF.Token != "", "civitai_token": s.Civitai.Token != "",
-		"labs": catalog.Labs, "quantizers": catalog.Quantizers,
+		"labs": catalog.Labs, "quantizers": catalog.Quantizers, "version": s.Version,
 	})
 }
 

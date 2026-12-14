@@ -21,17 +21,38 @@
 	async function loadTidy() {
 		try {
 			tidy = (await get('/api/tidy')) ?? [];
-			for (const t of tidy) tidyPick[t.id] ??= { drop: !!t.drop, archive: !!t.archive };
+			for (const t of tidy) {
+				tidyPick[t.id] ??= { drop: !!t.drop, archive: !!t.archive, addons: {} };
+				// add-ons are offered, not ticked: leaving one out may have been the point
+				for (const a of t.addons ?? []) tidyPick[t.id].addons[a.kind] ??= { on: false, sel: a.sel };
+			}
 		} catch {
 			tidy = [];
+		}
+	}
+	async function dismiss(t, rule) {
+		try {
+			await post('/api/tidy', { items: [{ id: t.id, dismiss: [rule] }] });
+			await loadTidy();
+		} catch (e) {
+			tidyNote = e.message;
 		}
 	}
 	async function applyTidy() {
 		tidyNote = '…';
 		try {
-			const items = tidy.map((t) => ({ id: t.id, drop: !!tidyPick[t.id]?.drop, archive: !!tidyPick[t.id]?.archive }));
+			const items = tidy.map((t) => ({
+				id: t.id,
+				drop: !!tidyPick[t.id]?.drop,
+				archive: !!tidyPick[t.id]?.archive,
+				addons: Object.fromEntries(
+					Object.entries(tidyPick[t.id]?.addons ?? {})
+						.filter(([, a]) => a.on)
+						.map(([k, a]) => [k, a.sel])
+				)
+			}));
 			const r = await post('/api/tidy', { items });
-			tidyNote = `Dropped ${r.dropped_files} file(s), marked ${r.archived} item(s) archive only.`;
+			tidyNote = `Dropped ${plural(r.dropped_files, 'file')}, added ${plural(r.added_files, 'file')}, marked ${plural(r.archived, 'item')} archive only.`;
 			showTidy = false;
 			await load();
 			await loadTidy();
@@ -65,7 +86,7 @@
 		try {
 			const r = await post(`/api/items/${it.id}/${action}`);
 			if (action === 'verify') {
-				notes[it.id] = r.bad?.length ? `${r.bad.length} file(s) fail verification: ${r.bad.join(', ')}` : `all ${r.checked} files verified`;
+				notes[it.id] = r.bad?.length ? `${plural(r.bad.length, 'file')} failed verification: ${r.bad.join(', ')}` : `all ${r.checked} files verified`;
 			} else {
 				notes[it.id] = '';
 			}
@@ -134,20 +155,35 @@
 	);
 
 	// Grouped by model: every repo of one model (original, quants, finetunes) together.
-	const modelOf = (i) => i.model?.name ?? i.repo;
+	// Grouped by the model a repo is a form of (server-side lineage walk): originals, then
+	// quants that run them, then derivatives each followed by their own quants.
+	const groupOf = (i) => i.group?.key || `repo:${i.repo}`;
+	const groupName = (i) => i.group?.name || i.title;
 	const shown = $derived(
-		grouped ? [...filtered].sort((a, b) => modelOf(a).localeCompare(modelOf(b)) || a.id - b.id) : filtered
+		grouped
+			? [...filtered].sort(
+					(a, b) =>
+						groupName(a).localeCompare(groupName(b)) ||
+						groupOf(a).localeCompare(groupOf(b)) ||
+						(a.group?.order ?? '').localeCompare(b.group?.order ?? '') ||
+						a.id - b.id
+				)
+			: filtered
 	);
 	const groupSize = $derived.by(() => {
 		const g = {};
 		for (const i of shown) {
-			const k = modelOf(i);
+			const k = groupOf(i);
 			g[k] = g[k] ?? { n: 0, bytes: 0 };
 			g[k].n++;
 			g[k].bytes += i.total_bytes;
 		}
 		return g;
 	});
+	const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+	const TIER = ['original', 'quant', 'derivative'];
+	// a derivative's own quants sit indented under it
+	const nested = (i) => i.group?.tier === 2 && Number((i.group.order ?? '').split('|')[2] ?? 0) > 0;
 
 	// What is left to fetch, and how long that takes at the current speed.
 	const queue = $derived.by(() => {
@@ -236,8 +272,9 @@
 				{#if t.drop}
 					<label class="small">
 						<input type="checkbox" bind:checked={tidyPick[t.id].drop} />
-						drop {Object.keys(t.drop).length} file(s), {bytes(t.drop_bytes)}
+						drop {plural(Object.keys(t.drop).length, 'file')}, {bytes(t.drop_bytes)}
 					</label>
+					<button class="small" onclick={() => dismiss(t, 'drop')} title="Stop proposing this">dismiss</button>
 					<details class="small">
 						<summary>which</summary>
 						<ul>{#each Object.entries(t.drop).sort() as [path, why] (path)}<li><code>{path}</code>: {why}</li>{/each}</ul>
@@ -248,7 +285,21 @@
 						<input type="checkbox" bind:checked={tidyPick[t.id].archive} />
 						mark archive only <span class="muted">({t.archive})</span>
 					</label>
+					<button class="small" onclick={() => dismiss(t, 'archive')} title="Stop proposing this">dismiss</button>
 				{/if}
+				{#each t.addons ?? [] as a (a.kind)}
+					<span class="small addon">
+						<label title={a.text}>
+							<input type="checkbox" bind:checked={tidyPick[t.id].addons[a.kind].on} />
+							add {a.kind}
+						</label>
+						<select bind:value={tidyPick[t.id].addons[a.kind].sel} aria-label="{a.kind} precision">
+							{#each a.variants as v (v.label)}<option value={v.label}>{v.label} · {bytes(v.bytes)}</option>{/each}
+						</select>
+						<span class="muted">{a.text}</span>
+						<button class="small" onclick={() => dismiss(t, `addon:${a.kind}`)} title="Stop proposing this add-on for this item">dismiss</button>
+					</span>
+				{/each}
 			</div>
 		{/each}
 		<p class="row"><button class="primary" onclick={applyTidy}>Apply ticked</button> <button onclick={() => (showTidy = false)}>Close</button></p>
@@ -270,23 +321,24 @@
 		</thead>
 		<tbody>
 			{#each shown as it, idx (it.id)}
-				{#if grouped && (idx === 0 || modelOf(shown[idx - 1]) !== modelOf(it))}
+				{#if grouped && (idx === 0 || groupOf(shown[idx - 1]) !== groupOf(it))}
 					<tr class="group">
 						<td colspan="5">
-							<strong>{modelOf(it)}</strong>
+							<strong>{groupName(it)}</strong>
 							<span class="muted small">
-								{#if it.model?.family}{it.model.family} family · {/if}{groupSize[modelOf(it)].n} item(s) · {bytes(groupSize[modelOf(it)].bytes)}
+								{plural(groupSize[groupOf(it)].n, 'item')} · {bytes(groupSize[groupOf(it)].bytes)}
 							</span>
 						</td>
 					</tr>
 				{/if}
 				<tr>
-					<td>
+					<td class:nested={grouped && nested(it)}>
+						{#if grouped}<span class="tier t{it.group?.tier ?? 1}">{TIER[it.group?.tier ?? 1]}</span>{/if}
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
 						<div class="pick">{it.summary}</div>
 						{#if it.parent}
 							<div class="muted small">
-								{#if !grouped}{relationText[it.model.relation] ?? it.model.relation} {it.parent} ·{/if}
+								{relationText[it.model.relation] ?? it.model.relation} {it.parent} ·
 								{#if it.parent_archived}<span title="The parent model is in the list too">parent archived</span>
 								{:else}parent not archived <a href="/hf?repo={encodeURIComponent(it.parent)}" title="Open the parent model with the usual pick made">add it</a>{/if}
 							</div>
@@ -481,6 +533,19 @@
 	tr.detail > td {
 		background: var(--card);
 	}
+	td.nested {
+		padding-left: 2rem;
+	}
+	.tier {
+		font-size: 0.72rem;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--muted);
+		margin-right: 0.4rem;
+	}
+	.tier.t2 {
+		color: var(--mid);
+	}
 	tr.group > td {
 		padding-top: 1rem;
 		border-bottom: 2px solid var(--line);
@@ -495,6 +560,12 @@
 		flex-wrap: wrap;
 		gap: 0.3rem 1rem;
 		align-items: baseline;
+	}
+	.addon {
+		display: inline-flex;
+		gap: 0.4rem;
+		align-items: baseline;
+		flex-wrap: wrap;
 	}
 	.tidyrow details {
 		flex-basis: 100%;

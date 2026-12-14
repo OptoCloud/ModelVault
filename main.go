@@ -88,7 +88,7 @@ func setup(log *slog.Logger, open func(string) (*store.Store, error)) (*app, err
 		Store: st, Root: cfg.Root, HF: hfc, Civitai: cvc, HTTP: client, Log: log,
 		Space: fetch.Space{Root: cfg.Root, PoolBytes: cfg.PoolBytes, MaxFill: cfg.MaxFill},
 	})
-	srv := &api.Server{Cfg: cfg, Store: st, Worker: worker, HF: hfc, Civitai: cvc, UI: web.FS(), Log: log}
+	srv := &api.Server{Cfg: cfg, Store: st, Worker: worker, HF: hfc, Civitai: cvc, UI: web.FS(), Log: log, Version: version}
 	return &app{cfg, st, worker, srv}, nil
 }
 
