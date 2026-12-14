@@ -10,7 +10,7 @@
 	let open = $state(null); // expanded item id
 	let detail = $state(null);
 	let notes = $state({}); // per-item action results
-	let filter = $state('all');
+	let filter = $state('current');
 
 	async function load() {
 		try {
@@ -37,6 +37,7 @@
 			} else {
 				notes[it.id] = '';
 			}
+			if (action === 'remove' && open === it.id) open = null;
 			await load();
 			refreshStatus();
 		} catch (e) {
@@ -44,20 +45,43 @@
 		}
 	}
 
+	const clearable = $derived(items.filter((i) => i.status === 'cancelled' && !i.done_files));
+	async function clearCancelled() {
+		for (const it of clearable) await act(it, 'remove');
+	}
+
 	async function toggle(it) {
 		open = open === it.id ? null : it.id;
 		detail = open != null ? await get(`/api/items/${open}`) : null;
 	}
 
+	const active = (i) => i.status === 'queued' || i.status === 'running';
 	const shown = $derived(
-		filter === 'all'
-			? items
-			: filter === 'active'
-				? items.filter((i) => i.status === 'queued' || i.status === 'running')
-				: filter === 'updates'
-					? items.filter(hasUpdate)
-					: items.filter((i) => i.status === filter)
+		filter === 'current'
+			? items.filter((i) => i.status !== 'cancelled')
+			: filter === 'all'
+				? items
+				: filter === 'active'
+					? items.filter(active)
+					: filter === 'updates'
+						? items.filter(hasUpdate)
+						: items.filter((i) => i.status === filter)
 	);
+
+	// What is left to fetch, and how long that takes at the current speed.
+	const queue = $derived.by(() => {
+		const a = items.filter(active);
+		const left = a.reduce((t, i) => t + Math.max(i.total_bytes - i.done_bytes - (i.in_flight ?? 0), 0), 0);
+		const speed = a.reduce((t, i) => t + (i.speed ?? 0), 0);
+		return { count: a.length, left, speed, eta: speed > 0 ? left / speed : 0 };
+	});
+
+	function duration(s) {
+		if (!s) return '';
+		const h = Math.floor(s / 3600);
+		const m = Math.round((s % 3600) / 60);
+		return h ? `${h} h ${m} min` : `${m} min`;
+	}
 
 	function hasUpdate(it) {
 		return it.latest_revision && it.latest_revision !== it.revision;
@@ -68,25 +92,48 @@
 		return Math.min((it.done_bytes + (it.in_flight ?? 0)) / it.total_bytes, 1);
 	}
 
+	const meta = (it) => (typeof it.meta === 'string' ? JSON.parse(it.meta) : it.meta) ?? {};
+
+	function hubType(it) {
+		return it.repo_type === 'dataset' ? 'dataset' : 'model';
+	}
+	function revHref(it) {
+		if (it.source !== 'hf') return meta(it).page ?? null;
+		return `https://huggingface.co/${it.repo_type === 'dataset' ? 'datasets/' : ''}${it.repo}/tree/${it.revision}`;
+	}
+	function editHref(it) {
+		return `/hf?type=${hubType(it)}&repo=${encodeURIComponent(it.repo)}&ref=${it.revision}&item=${it.id}`;
+	}
 	function updateHref(it) {
-		if (it.source === 'hf') {
-			const type = it.repo_type === 'dataset' ? 'dataset' : 'model';
-			return `/hf?type=${type}&repo=${encodeURIComponent(it.repo)}&ref=${it.latest_revision}`;
-		}
+		if (it.source === 'hf') return `/hf?type=${hubType(it)}&repo=${encodeURIComponent(it.repo)}&ref=${it.latest_revision}`;
 		return `/civitai?id=${it.repo}`;
+	}
+	function nextCheck(it) {
+		if (!it.checked_at) return 'after it finishes';
+		const s = (new Date(it.checked_at).getTime() + 6 * 3600e3 - Date.now()) / 1000;
+		return s > 60 ? `in ${duration(s)}` : 'soon';
 	}
 </script>
 
 <div class="row head">
 	<h1>Queue &amp; library</h1>
+	{#if queue.count}
+		<span class="muted">
+			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed} · about {duration(queue.eta)} at {bytes(queue.speed)}/s{/if}
+		</span>
+	{/if}
 	<span class="spacer"></span>
+	{#if clearable.length}
+		<button onclick={clearCancelled} title="Forget cancelled items that have nothing downloaded; their partial files are cleared">Clear cancelled ({clearable.length})</button>
+	{/if}
 	<select bind:value={filter} aria-label="Filter">
-		<option value="all">all</option>
+		<option value="current">all but cancelled</option>
 		<option value="active">queued and running</option>
 		<option value="done">done</option>
 		<option value="failed">failed</option>
 		<option value="cancelled">cancelled</option>
 		<option value="updates">updates available</option>
+		<option value="all">everything</option>
 	</select>
 </div>
 
@@ -101,21 +148,23 @@
 				<th>Item</th>
 				<th>Status</th>
 				<th class="num">Size</th>
-				<th>Run</th>
+				<th>Memory</th>
 				<th></th>
 			</tr>
 		</thead>
 		<tbody>
 			{#each shown as it (it.id)}
 				{@const fit = typeof it.fit === 'string' ? JSON.parse(it.fit) : it.fit}
+				{@const m = meta(it)}
 				<tr>
 					<td>
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
+						<div class="pick">{it.summary}</div>
 						<div class="muted small">
 							<span class="chip">{it.kind}</span>
-							{it.source} · <span class="mono">{it.revision.slice(0, 12)}</span>
-							· {ago(it.created_at)} by {it.requested_by}
-							{#if it.follow}· following{/if}
+							{#if revHref(it)}<a class="mono" href={revHref(it)} target="_blank" rel="noreferrer noopener" title="This revision upstream">{it.revision.slice(0, 12)}</a>{:else}<span class="mono">{it.revision.slice(0, 12)}</span>{/if}
+							· {ago(it.created_at)}
+							{#if it.follow}· updates checked {it.checked_at ? ago(it.checked_at) : 'not yet'}, next {nextCheck(it)}{/if}
 							{#if hasUpdate(it)}
 								· <a href={updateHref(it)}>newer revision available</a>
 							{/if}
@@ -123,7 +172,8 @@
 					</td>
 					<td>
 						<span class="status {it.status}">{it.status}</span>
-						{#if it.status === 'running' || it.status === 'queued' || (it.status !== 'done' && it.done_bytes > 0)}
+						{#if it.status === 'done'}<span class="verified" title="Every file matched the hash its source publishes">✓ verified</span>{/if}
+						{#if active(it) || (it.status !== 'done' && it.done_bytes > 0)}
 							<div class="prog"><span style="width:{progress(it) * 100}%"></span></div>
 							<div class="muted small">
 								{(progress(it) * 100).toFixed(1)}%{#if it.speed} · {bytes(it.speed)}/s{/if}
@@ -131,36 +181,47 @@
 						{/if}
 						{#if it.error}<div class="err small">{it.error}</div>{/if}
 					</td>
-					<td class="num">{bytes(it.total_bytes)}<div class="muted small">{it.file_count} files</div></td>
+					<td class="num">
+						{bytes(it.total_bytes)}
+						<div class="muted small">{it.file_count}{#if m.repo_files} of {m.repo_files}{/if} files</div>
+					</td>
 					<td><FitBadge {fit} /></td>
 					<td class="actions">
-						{#if it.status === 'running' || it.status === 'queued'}
+						{#if it.source === 'hf'}<a class="button" href={editHref(it)} title="Change which files of this revision are fetched">Edit files</a>{/if}
+						{#if active(it)}
 							<button onclick={() => act(it, 'cancel')}>Cancel</button>
 						{/if}
 						{#if it.status === 'failed' || it.status === 'cancelled'}
 							<button onclick={() => act(it, 'retry')}>Resume</button>
+							{#if !it.done_files}<button onclick={() => act(it, 'remove')} title="Forget it; partial files are cleared">Remove</button>{/if}
 						{/if}
 						{#if it.status === 'done'}
 							<button onclick={() => act(it, 'verify')} title="Re-read every file and check its hash">Verify</button>
-							<button onclick={() => act(it, 'check')} title="Ask upstream for the latest revision now">Check</button>
 						{/if}
-						<button onclick={() => act(it, it.follow ? 'unfollow' : 'follow')}>{it.follow ? 'Unfollow' : 'Follow'}</button>
 						{#if notes[it.id]}<div class="small">{notes[it.id]}</div>{/if}
 					</td>
 				</tr>
 				{#if open === it.id && detail}
 					<tr class="detail">
 						<td colspan="5">
-							<div class="small">
-								<div>Stored at <code>{detail.dest}/</code></div>
-								{#if detail.meta?.page}<div><a href={detail.meta.page} target="_blank" rel="noreferrer noopener">upstream page ↗</a></div>{/if}
+							<div class="small row">
+								<span>Stored at <code>{detail.dest}/</code></span>
+								{#if m.page}<a href={m.page} target="_blank" rel="noreferrer noopener">upstream page ↗</a>{/if}
+								<span class="spacer"></span>
+								{#if it.status === 'done'}
+									<button onclick={() => act(it, 'check')} title="Ask upstream for the latest revision now">Check for update now</button>
+								{/if}
+								<label title="Check upstream every 6 h and offer newer revisions">
+									<input type="checkbox" checked={it.follow} onchange={(e) => act(it, e.currentTarget.checked ? 'follow' : 'unfollow')} />
+									tell me about updates
+								</label>
 							</div>
 							<table>
 								<tbody>
 									{#each detail.files as f (f.path)}
 										<tr>
 											<td class="mono">{f.path}</td>
-											<td>{f.status}{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
+											<td>{f.status === 'done' ? '✓ verified' : f.status}{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
 											<td class="num">{bytes(f.size)}</td>
 											<td class="mono muted">{(f.got_sha256 || f.sha256 || f.git_oid || '').slice(0, 12)}</td>
 										</tr>
@@ -224,6 +285,27 @@
 	}
 	.actions {
 		white-space: nowrap;
+	}
+	.pick {
+		font-size: 0.85rem;
+		margin: 0.1rem 0;
+	}
+	.verified {
+		color: var(--good);
+		font-size: 0.82rem;
+		margin-left: 0.4rem;
+	}
+	.head {
+		gap: 1rem;
+	}
+	a.button {
+		display: inline-block;
+		font-size: 0.82rem;
+		padding: 0.2rem 0.5rem;
+		border: 1px solid var(--line);
+		border-radius: 4px;
+		text-decoration: none;
+		color: inherit;
 	}
 	.actions button {
 		font-size: 0.82rem;

@@ -75,6 +75,9 @@
 	<p class="muted">Loading…</p>
 {:else}
 	<h1>{model.name}</h1>
+	{#if status.data && !status.data.civitai_token}
+		<p class="muted">No Civitai API key is set, so files that need an account will refuse to download.</p>
+	{/if}
 	<div class="card row">
 		<a href="https://civitai.com/models/{model.id}" target="_blank" rel="noreferrer noopener">on Civitai ↗</a>
 		<span class="chip">{model.type}</span>

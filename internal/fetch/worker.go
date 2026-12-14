@@ -156,7 +156,7 @@ func (w *Worker) process(parent context.Context, it *store.Item) {
 			if parent.Err() != nil { // shutting down: resume on next start
 				_ = w.Store.SetStatus(context.Background(), it.ID, "queued", "")
 			} else {
-				_ = w.Store.SetStatus(parent, it.ID, "cancelled", "cancelled; partial files kept for resume")
+				_ = w.Store.SetStatus(parent, it.ID, "cancelled", "partial files kept for resume")
 			}
 			log.Info("stopped")
 			return
@@ -606,4 +606,67 @@ func human(n int64) string {
 		e++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(d), "KMGTPE"[e])
+}
+
+// Running reports whether the item is being fetched right now.
+func (w *Worker) Running(id int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.cancels[id]
+	return ok
+}
+
+// Stop cancels a running item and waits until the loop has let go of it.
+func (w *Worker) Stop(ctx context.Context, id int64) error {
+	if !w.Cancel(id) {
+		return nil
+	}
+	for w.Running(id) {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("item %d did not stop: %w", id, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+// DropPartials removes the .part files of picks that were taken out of an item.
+func (w *Worker) DropPartials(it *store.Item, paths []string) {
+	dest, err := w.itemDir(it)
+	if err != nil {
+		return
+	}
+	for _, p := range paths {
+		rel, err := safepath.Rel(p)
+		if err != nil {
+			continue
+		}
+		if part, err := safepath.Under(filepath.Join(dest, partialDir), rel+".part"); err == nil {
+			_ = os.Remove(part)
+		}
+	}
+}
+
+// Forget clears what a removed item left: its .partial tree, and its directory if that is then
+// empty. Finished files are never touched; the caller refuses items that have any.
+func (w *Worker) Forget(it *store.Item) error {
+	dest, err := w.itemDir(it)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(dest, partialDir)); err != nil {
+		return err
+	}
+	_ = os.Remove(dest) // only if empty
+	return nil
+}
+
+// itemDir is destDir without creating it.
+func (w *Worker) itemDir(it *store.Item) (string, error) {
+	rel, err := safepath.Rel(it.Dest)
+	if err != nil {
+		return "", err
+	}
+	return safepath.Under(w.Root, rel)
 }

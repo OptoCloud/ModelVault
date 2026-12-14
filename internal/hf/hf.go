@@ -59,6 +59,10 @@ func (c *Client) Search(ctx context.Context, repoType, q string, limit int) ([]S
 	v.Set("limit", fmt.Sprint(limit))
 	v.Set("sort", "downloads")
 	v.Set("direction", "-1")
+	// The list leaves lastModified out unless asked, and expand replaces the default fields.
+	for _, f := range []string{"downloads", "likes", "pipeline_tag", "tags", "lastModified", "gated"} {
+		v.Add("expand[]", f)
+	}
 	var hits []SearchHit
 	_, err = c.getJSON(ctx, c.Endpoint+"/api/"+base+"?"+v.Encode(), &hits)
 	return hits, err

@@ -61,6 +61,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/items/{id}/follow", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/unfollow", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/check", s.itemAction)
+	api.HandleFunc("POST /api/items/{id}/files", s.editFiles)
+	api.HandleFunc("POST /api/items/{id}/remove", s.removeItem)
 	mux.Handle("/api/", s.auth(api))
 	mux.Handle("/", s.auth(s.static()))
 	return securityHeaders(mux)
@@ -404,39 +406,26 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Errorf("pick at least one file"))
 		return
 	}
-
-	sizes := map[string]int64{}
+	// The same repo at the same revision is one item: change its files instead of adding another.
+	if dup, err := s.Store.Existing(ctx, it.Source, it.Repo, it.Revision); err != nil {
+		fail(w, 500, err)
+		return
+	} else if dup != 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":       fmt.Sprintf("already in the list as item %d; edit its files instead", dup),
+			"existing_id": dup,
+		})
+		return
+	}
+	fitJSON, code, err := s.checkPick(ctx, req.Kind, files, it.Meta, req.Override, 0)
+	if err != nil {
+		fail(w, code, err)
+		return
+	}
+	it.Fit = fitJSON
 	var total int64
 	for _, f := range files {
-		sizes[f.Path] = f.Size
 		total += f.Size
-	}
-	var meta struct {
-		MoE bool `json:"moe"`
-	}
-	_ = json.Unmarshal(it.Meta, &meta)
-	res := s.estimate(req.Kind, sizes, meta.MoE)
-	if res.Verdict == fit.TooBig && !req.Override {
-		fail(w, http.StatusConflict, fmt.Errorf("needs about %s of memory, over the %s budget; override to queue it anyway",
-			gib(res.EstimateBytes), gib(res.BudgetBytes)))
-		return
-	}
-	it.Fit, _ = json.Marshal(res)
-
-	pending, err := s.Store.PendingBytes(ctx)
-	if err != nil {
-		fail(w, 500, err)
-		return
-	}
-	u, err := s.Worker.Space.Usage()
-	if err != nil {
-		fail(w, 500, err)
-		return
-	}
-	if pending+total > u.Room {
-		fail(w, http.StatusInsufficientStorage, fmt.Errorf("%s picked plus %s already queued, but only %s left before the pool passes %.0f%%",
-			gib(total), gib(pending), gib(u.Room), u.MaxFill*100))
-		return
 	}
 
 	it.Kind, it.Follow, it.RequestedBy = req.Kind, req.Follow, user(r)
@@ -448,6 +437,42 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 	s.Log.Info("queued", "item", id, "source", it.Source, "repo", it.Repo, "rev", it.Revision, "files", len(files), "bytes", total, "by", it.RequestedBy)
 	s.Worker.Wake()
 	writeJSON(w, 201, map[string]any{"id": id})
+}
+
+// checkPick estimates memory and checks space for a pick; skip leaves one item's own pending
+// bytes out (it is being edited). It returns the fit to store, or an HTTP code and the reason.
+func (s *Server) checkPick(ctx context.Context, kind string, files []store.File, metaJSON json.RawMessage, override bool, skip int64) (json.RawMessage, int, error) {
+	sizes := map[string]int64{}
+	var total int64
+	for _, f := range files {
+		sizes[f.Path] = f.Size
+		if f.Status != "done" {
+			total += f.Size
+		}
+	}
+	var meta struct {
+		MoE bool `json:"moe"`
+	}
+	_ = json.Unmarshal(metaJSON, &meta)
+	res := s.estimate(kind, sizes, meta.MoE)
+	if res.Verdict == fit.TooBig && !override {
+		return nil, http.StatusConflict, fmt.Errorf("needs about %s of memory, over the %s budget; tick \"download anyway\" to keep it as archive only",
+			gib(res.EstimateBytes), gib(res.BudgetBytes))
+	}
+	fitJSON, _ := json.Marshal(res)
+	pending, err := s.Store.PendingBytesExcept(ctx, skip)
+	if err != nil {
+		return nil, 500, err
+	}
+	u, err := s.Worker.Space.Usage()
+	if err != nil {
+		return nil, 500, err
+	}
+	if pending+total > u.Room {
+		return nil, http.StatusInsufficientStorage, fmt.Errorf("%s picked plus %s already queued, but only %s left before the pool passes %.0f%%",
+			gib(total), gib(pending), gib(u.Room), u.MaxFill*100)
+	}
+	return fitJSON, 0, nil
 }
 
 func (s *Server) planHF(ctx context.Context, req createReq) (*store.Item, []store.File, error) {
@@ -488,7 +513,12 @@ func (s *Server) planHF(ctx context.Context, req createReq) (*store.Item, []stor
 	if req.RepoType == "dataset" {
 		kind = "dataset"
 	}
+	var repoBytes int64
+	for _, f := range tree {
+		repoBytes += f.Size
+	}
 	meta, _ := json.Marshal(map[string]any{
+		"repo_files": len(tree), "repo_bytes": repoBytes,
 		"moe": moe, "pipeline_tag": info.PipelineTag, "tags": info.Tags, "gated": info.Gated,
 		"card": info.CardData, "page": fmt.Sprintf("%s/%s%s", s.HF.Endpoint, map[string]string{"dataset": "datasets/"}[req.RepoType], req.Repo),
 	})
@@ -603,8 +633,10 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 	}
 	type liveItem struct {
 		*store.Item
-		InFlight int64 `json:"in_flight"`
-		Speed    int64 `json:"speed"`
+		InFlight  int64  `json:"in_flight"`
+		Speed     int64  `json:"speed"`
+		Summary   string `json:"summary"`
+		DoneFiles int    `json:"done_files"`
 	}
 	out := make([]liveItem, 0, len(items))
 	for _, it := range items {
@@ -612,6 +644,19 @@ func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {
 		if it.Status == "running" {
 			l.InFlight, l.Speed = s.Worker.Live(it.ID)
 		}
+		files, err := s.Store.Files(r.Context(), it.ID)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		paths := make([]string, len(files))
+		for i, f := range files {
+			paths[i] = f.Path
+			if f.Status == "done" {
+				l.DoneFiles++
+			}
+		}
+		l.Summary = Summary(paths)
 		out = append(out, l)
 	}
 	writeJSON(w, 200, out)
@@ -658,7 +703,7 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 		case "running":
 			s.Worker.Cancel(id)
 		case "queued":
-			err = s.Store.SetStatus(ctx, id, "cancelled", "cancelled before it started")
+			err = s.Store.SetStatus(ctx, id, "cancelled", "")
 		default:
 			err = fmt.Errorf("item is %s", it.Status)
 		}
@@ -689,6 +734,123 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]string{"ok": action})
+}
+
+type editReq struct {
+	Paths    []string `json:"paths"`
+	Override bool     `json:"override"`
+}
+
+// editFiles changes which files of a Hugging Face item are fetched, at the item's pinned
+// revision. A running item is stopped first and requeued; partial files of dropped picks go.
+func (s *Server) editFiles(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		fail(w, 400, err)
+		return
+	}
+	var req editReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	it, err := s.Store.Get(ctx, id)
+	if errors.Is(err, store.ErrNoItem) {
+		fail(w, 404, err)
+		return
+	}
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	if it.Source != "hf" {
+		fail(w, 400, fmt.Errorf("only Hugging Face items can change their files"))
+		return
+	}
+	_, planned, err := s.planHF(ctx, createReq{RepoType: it.RepoType, Repo: it.Repo, Ref: it.Revision, Paths: req.Paths, Kind: it.Kind})
+	if err != nil {
+		fail(w, upstreamCode(err), err)
+		return
+	}
+	if len(planned) == 0 {
+		fail(w, 400, fmt.Errorf("pick at least one file, or cancel the item"))
+		return
+	}
+	done := map[string]bool{}
+	for _, f := range it.Files {
+		if f.Status == "done" {
+			done[f.Path] = true
+		}
+	}
+	for i := range planned {
+		if done[planned[i].Path] {
+			planned[i].Status = "done"
+			delete(done, planned[i].Path)
+		}
+	}
+	if len(done) > 0 {
+		fail(w, http.StatusConflict, fmt.Errorf("already downloaded, so they stay: %v", keys(done)))
+		return
+	}
+	fitJSON, code, err := s.checkPick(ctx, it.Kind, planned, it.Meta, req.Override, id)
+	if err != nil {
+		fail(w, code, err)
+		return
+	}
+	if err := s.Worker.Stop(ctx, id); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	dropped, err := s.Store.ReplaceFiles(ctx, id, planned, fitJSON)
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	s.Worker.DropPartials(it, dropped)
+	s.Log.Info("edited", "item", id, "repo", it.Repo, "files", len(planned), "dropped", len(dropped), "by", user(r))
+	s.Worker.Wake()
+	writeJSON(w, 200, map[string]any{"id": id, "dropped": dropped})
+}
+
+// removeItem forgets a cancelled or failed item that has nothing finished on disk, and clears
+// its partial files. Finished downloads are only ever removed by hand.
+func (s *Server) removeItem(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		fail(w, 400, err)
+		return
+	}
+	it, err := s.Store.Get(r.Context(), id)
+	if errors.Is(err, store.ErrNoItem) {
+		fail(w, 404, err)
+		return
+	}
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	if it.Status != "cancelled" && it.Status != "failed" {
+		fail(w, http.StatusConflict, fmt.Errorf("item is %s; cancel it first", it.Status))
+		return
+	}
+	for _, f := range it.Files {
+		if f.Status == "done" {
+			fail(w, http.StatusConflict, fmt.Errorf("%s is already downloaded under %s; remove that directory by hand", f.Path, it.Dest))
+			return
+		}
+	}
+	if err := s.Worker.Forget(it); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	if err := s.Store.Delete(r.Context(), id); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	s.Log.Info("removed", "item", id, "repo", it.Repo, "by", user(r))
+	writeJSON(w, 200, map[string]any{"removed": id})
 }
 
 func keys[K comparable](m map[K]bool) []K {

@@ -5,12 +5,15 @@
 	import { get, post } from '#lib/api.js';
 	import { bytes, verdictLabel } from '#lib/format.js';
 	import { status, refreshStatus } from '#lib/status.svelte.js';
-	import { fitOf, plainQuality, ggufVariants, mmproj, recommendVariant, smallFiles, standardWeights } from '#lib/pick.js';
+	import { fitOf, plainQuality, ggufVariants, addons, addonVariant, recommendVariant, smallFiles, standardWeights } from '#lib/pick.js';
 	import FitBadge from '#lib/FitBadge.svelte';
 
 	const type = page.url.searchParams.get('type') ?? 'model';
 	const repo = page.url.searchParams.get('repo') ?? '';
 	let ref = $state(page.url.searchParams.get('ref') ?? 'main');
+	// ?item=N edits that queued item's files instead of adding a new one
+	const editId = Number(page.url.searchParams.get('item')) || 0;
+	let existing = $state(null); // an item for this repo and revision already in the list
 
 	let data = $state(null);
 	let error = $state('');
@@ -18,7 +21,8 @@
 	let picked = $state(new Set());
 	// choice: a GGUF variant key, 'standard', 'all', or 'custom' once files are ticked by hand
 	let choice = $state('');
-	let vision = $state(true);
+	let addonOn = $state({}); // add-on key -> ticked
+	let addonSel = $state({}); // add-on key -> chosen precision
 	let filter = $state('');
 	let kind = $state('other');
 	let follow = $state(true);
@@ -28,12 +32,14 @@
 	let queueError = $state('');
 
 	const files = $derived(data?.files ?? []);
-	const variants = $derived(ggufVariants(files));
-	const adapter = $derived(mmproj(files));
+	const params = $derived(data?.info?.gguf?.total ?? data?.info?.safetensors?.total ?? 0);
+	const variants = $derived(ggufVariants(files, params));
+	const extras = $derived(addons(files));
 	const standard = $derived(standardWeights(files));
 	const budget = $derived(status.data?.budget_bytes ?? 96 * 2 ** 30);
 	const moe = $derived(data?.moe ?? false);
-	const extra = $derived(adapter && vision ? adapter.size : 0);
+	const addonPaths = (a) => addonVariant(a, addonSel[a.key]).paths;
+	const extra = $derived(extras.filter((a) => addonOn[a.key]).reduce((t, a) => t + addonVariant(a, addonSel[a.key]).size, 0));
 	const recommended = $derived(recommendVariant(variants, extra, moe, budget));
 	const allSize = $derived(files.reduce((a, f) => a + f.size, 0));
 	const standardSize = $derived(
@@ -47,6 +53,25 @@
 			data = await get('/api/hf/repo', { type, repo, ref });
 			kind = data.suggested_kind;
 			if (!status.data) await refreshStatus();
+			addonOn = Object.fromEntries(extras.map((a) => [a.key, a.on]));
+			addonSel = Object.fromEntries(extras.map((a) => [a.key, a.sel]));
+			if (editId) {
+				const it = await get(`/api/items/${editId}`);
+				existing = it;
+				kind = it.kind;
+				follow = it.follow;
+				picked = new Set(it.files.map((f) => f.path));
+				for (const a of extras) {
+					const v = a.variants.find((v) => v.paths.every((p) => picked.has(p)));
+					addonOn[a.key] = !!v;
+					if (v) addonSel[a.key] = v.label;
+				}
+				const v = variants.find((v) => v.paths.every((p) => picked.has(p)));
+				choice = v ? v.key : 'custom';
+				return;
+			}
+			const items = (await get('/api/items')) ?? [];
+			existing = items.find((i) => i.source === 'hf' && i.repo === repo && i.revision === data.info.sha && i.status !== 'cancelled') ?? null;
 			if (type === 'dataset' || (!variants.length && !standard.length)) choose('all');
 			else if (variants.length) choose(recommended.key);
 			else choose('standard');
@@ -61,18 +86,27 @@
 	function pathsFor(c) {
 		if (c === 'all') return files.map((f) => f.path);
 		const base = smallFiles(files).filter((p) => !p.toLowerCase().endsWith('.gguf'));
-		if (c === 'standard') return [...base, ...standard];
+		const add = extras.filter((a) => addonOn[a.key]).flatMap(addonPaths);
+		if (c === 'standard') return [...base, ...standard, ...add];
 		const v = variants.find((v) => v.key === c);
 		if (!v) return base;
-		return [...base, ...v.paths, ...(adapter && vision ? [adapter.path] : [])];
+		return [...base, ...v.paths, ...add];
 	}
 	function choose(c) {
 		choice = c;
 		picked = new Set(pathsFor(c));
 	}
-	function setVision(on) {
-		vision = on;
-		if (variants.some((v) => v.key === choice)) choose(choice);
+	function setAddon(a, on, sel = addonSel[a.key]) {
+		if (choice === 'custom') {
+			setMany(a.variants.flatMap((v) => v.paths), false);
+			addonOn[a.key] = on;
+			addonSel[a.key] = sel;
+			if (on) setMany(addonPaths(a), true);
+			return;
+		}
+		addonOn[a.key] = on;
+		addonSel[a.key] = sel;
+		choose(choice);
 	}
 
 	const shown = $derived(
@@ -120,6 +154,12 @@
 		queuing = true;
 		queueError = '';
 		try {
+			if (editId) {
+				await post(`/api/items/${editId}/files`, { paths: [...picked], override });
+				await refreshStatus();
+				goto('/queue');
+				return;
+			}
 			await post('/api/items', {
 				source: 'hf',
 				repo_type: type,
@@ -164,6 +204,15 @@
 		{#if data.info.safetensors?.total}<span class="chip">{(data.info.safetensors.total / 1e9).toFixed(1)}B params</span>{/if}
 	</div>
 
+	{#if editId && existing}
+		<p class="card note">Editing item {existing.id} ({existing.status}). Downloaded files stay; files you untick are dropped, new ones are queued.</p>
+	{:else if existing}
+		<p class="card note">
+			Already in the list as item {existing.id} ({existing.status}).
+			<a href="/hf?type={type}&repo={encodeURIComponent(repo)}&ref={existing.revision}&item={existing.id}">Edit its files instead</a>
+		</p>
+	{/if}
+
 	<section class="card choose">
 		<h2>What to download</h2>
 		{#if variants.length}
@@ -186,12 +235,6 @@
 					</label>
 				{/each}
 			</div>
-			{#if adapter}
-				<label class="vision">
-					<input type="checkbox" checked={vision} onchange={(e) => setVision(e.currentTarget.checked)} />
-					Also let it see images (vision adapter, {bytes(adapter.size)})
-				</label>
-			{/if}
 		{:else}
 			<div class="options">
 				{#if standard.length}
@@ -212,7 +255,25 @@
 				</label>
 			</div>
 		{/if}
-		{#if choice === 'custom'}<p class="muted">Custom pick from the file list below.</p>{/if}
+		{#if extras.length}
+			<h3>Add-ons</h3>
+			{#each extras as a (a.key)}
+				<div class="addon">
+					<label>
+						<input type="checkbox" checked={addonOn[a.key]} onchange={(e) => setAddon(a, e.currentTarget.checked)} />
+						{a.text}
+					</label>
+					{#if a.variants.length > 1}
+						<select value={addonSel[a.key]} onchange={(e) => setAddon(a, true, e.currentTarget.value)} aria-label="Precision">
+							{#each a.variants as v (v.label)}<option value={v.label}>{v.label} · {bytes(v.size)}</option>{/each}
+						</select>
+					{:else}
+						<span class="muted">{bytes(a.variants[0].size)}</span>
+					{/if}
+				</div>
+			{/each}
+		{/if}
+		{#if choice === 'custom'}<p class="muted">Custom pick from the file list under Advanced.</p>{/if}
 	</section>
 
 	<div class="card bar">
@@ -222,14 +283,14 @@
 			{#if pickedSize > room}<span class="err">more than the {bytes(room)} of room left on the NAS</span>{/if}
 			<span class="spacer"></span>
 			{#if fit?.verdict === 'too-big'}
-				<label class="err"><input type="checkbox" bind:checked={override} /> download anyway</label>
+				<label class="err" title="Keep it in the archive even though it will not run on the budget"><input type="checkbox" bind:checked={override} /> download anyway (archive only)</label>
 			{/if}
 			<button
 				class="primary big"
 				onclick={queue}
-				disabled={queuing || picked.size === 0 || pickedSize > room || (fit?.verdict === 'too-big' && !override)}
+				disabled={queuing || picked.size === 0 || pickedSize > room || (fit?.verdict === 'too-big' && !override) || (existing && !editId)}
 			>
-				{queuing ? 'Starting…' : 'Download'}
+				{queuing ? 'Saving…' : editId ? 'Save changes' : 'Download'}
 			</button>
 		</div>
 		{#if queueError}<p class="err">{queueError}</p>{/if}
@@ -239,7 +300,7 @@
 		<summary>Advanced: folder, updates, revision, single files</summary>
 		<div class="row adv">
 			<label>sort into
-				<select bind:value={kind} disabled={type === 'dataset'}>
+				<select bind:value={kind} disabled={type === 'dataset' || !!editId}>
 					{#each status.data?.kinds ?? ['llm', 'image', 'audio', 'embed', 'vision', 'dataset', 'other'] as k}
 						<option value={k}>{k}</option>
 					{/each}
@@ -333,9 +394,22 @@
 	.runs.too-big {
 		color: var(--bad);
 	}
-	.vision {
-		display: block;
-		margin-top: 0.6rem;
+	h3 {
+		font-size: 0.95rem;
+		margin: 0.9rem 0 0.3rem;
+	}
+	.addon {
+		display: flex;
+		gap: 0.6rem;
+		align-items: center;
+		margin: 0.25rem 0;
+	}
+	.addon select {
+		font-size: 0.85rem;
+	}
+	.note {
+		margin: 0 0 0.8rem;
+		border-color: var(--accent);
 	}
 	button.big {
 		font-size: 1.05rem;

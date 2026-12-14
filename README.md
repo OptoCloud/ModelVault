@@ -19,6 +19,9 @@ point llama.cpp, ComfyUI or anything else at directly.
 - **Realistic to run.** A memory budget (default 96 GiB) flags picks whose weights will not fit;
   mixture-of-experts models that fit with experts in system RAM are marked separately. Over-budget
   picks need an explicit override.
+- **One entry per pick.** The same repo at the same revision is one item: **Edit files** changes
+  its pick (downloaded files stay), and cancelled items can be removed, which clears their
+  partial files. Finished downloads are only ever removed by hand.
 - **Space guard.** Refuses downloads that would take the pool past a fill limit (default 70%).
 - **Follow.** Followed items are checked upstream every 6 h. A newer revision is offered, never
   fetched or deleted on its own.

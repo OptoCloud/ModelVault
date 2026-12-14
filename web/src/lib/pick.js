@@ -34,14 +34,68 @@ export function plainQuality(bits) {
 }
 
 const isGGUF = (p) => p.toLowerCase().endsWith('.gguf');
-const isMmproj = (p) => isGGUF(p) && p.toLowerCase().includes('mmproj');
+const base = (p) => p.slice(p.lastIndexOf('/') + 1);
+
+// Helper files that ride along with a model but are not a size of it: vision projectors,
+// draft heads for speculative decoding, importance matrices, memory modules. Same rule as the
+// server's AuxLabel (internal/api/summary.go).
+const AUX_DIR = /(^|\/)(mtp|engram|eagle[^/]*)\//i;
+const AUX_NAME = /^(mtp[-_.]|eagle|dflash)|imatrix|mmproj/i;
+export function auxLabel(p) {
+	const d = p.match(AUX_DIR);
+	if (d) return d[2].toLowerCase() + '/';
+	const b = base(p);
+	if (!AUX_NAME.test(b)) return '';
+	const l = b.toLowerCase();
+	return ['mmproj', 'mtp', 'eagle', 'dflash', 'imatrix'].find((k) => l.includes(k)) ?? 'aux';
+}
+
+const ADDON_TEXT = {
+	mmproj: 'Let it see images (vision adapter)',
+	mtp: 'Draft head for faster generation (MTP)',
+	dflash: 'Draft head for faster generation (DFlash)',
+	eagle: 'Draft head for faster generation (EAGLE)',
+	imatrix: 'Importance matrix (only for making your own quants)',
+	engram: 'Engram module, other precisions'
+};
+const BIG = 50 * 1024 * 1024;
+
+// Add-ons, one checkbox each, with a precision to choose where several are offered (Q8_0 if
+// there is one, F16 for vision adapters, else the smallest). Small docs next to them ride along
+// with every pick anyway.
+export function addons(files) {
+	const groups = new Map();
+	for (const f of files) {
+		const l = auxLabel(f.path);
+		if (!l || (!f.weight && f.size < BIG)) continue;
+		const b = base(f.path).toLowerCase();
+		const kind = ['mtp', 'dflash', 'eagle'].find((k) => b.startsWith(k)) ?? l.replace(/\/$/, '').replace(/\d+$/, '');
+		const key = l.endsWith('/') ? `${l}${kind}` : kind;
+		const g = groups.get(key) ?? { key, kind, variants: new Map() };
+		const q = quant(f.path) || base(f.path);
+		const v = g.variants.get(q) ?? { label: q, paths: [], size: 0 };
+		v.paths.push(f.path);
+		v.size += f.size;
+		g.variants.set(q, v);
+		groups.set(key, g);
+	}
+	return [...groups.values()].map((g) => {
+		const variants = [...g.variants.values()].sort((a, b) => a.size - b.size);
+		const pref = g.kind === 'mmproj' ? /^F16$/ : /^Q8_0$/;
+		const sel = (variants.find((v) => pref.test(v.label)) ?? variants[0]).label;
+		return { key: g.key, text: ADDON_TEXT[g.kind] ?? `${g.kind} files`, variants, sel, on: g.kind === 'mmproj' };
+	});
+}
+
+export const addonVariant = (a, sel) => a.variants.find((v) => v.label === sel) ?? a.variants[0];
 
 // One GGUF quant (possibly in shards) per variant, fewest bits first (size is no guide for
-// gpt-oss, whose quants are all about the same size).
-export function ggufVariants(files) {
+// gpt-oss, whose quants are all about the same size). With the parameter count known, a file
+// far smaller than params x bits is not the model (a 1.6 GiB "BF16" of a 20B) and is left out.
+export function ggufVariants(files, params = 0) {
 	const m = new Map();
 	for (const f of files) {
-		if (!isGGUF(f.path) || isMmproj(f.path)) continue;
+		if (!isGGUF(f.path) || auxLabel(f.path)) continue;
 		const k = variantKey(f.path);
 		const label = quant(f.path) || k.split('/').pop();
 		const v = m.get(k) ?? { key: k, label, bits: bitsOf(label), paths: [], size: 0 };
@@ -49,13 +103,8 @@ export function ggufVariants(files) {
 		v.size += f.size;
 		m.set(k, v);
 	}
-	return [...m.values()].sort((a, b) => a.bits - b.bits || a.size - b.size);
-}
-
-// The vision adapter a GGUF needs to see images: F16 if offered, else the smallest.
-export function mmproj(files) {
-	const c = files.filter((f) => isMmproj(f.path)).sort((a, b) => a.size - b.size);
-	return c.find((f) => /f16/i.test(f.path) && !/bf16/i.test(f.path)) ?? c[0] ?? null;
+	const plausible = (v) => !params || !v.bits || v.size >= 0.35 * ((params * v.bits) / 8);
+	return [...m.values()].filter(plausible).sort((a, b) => a.bits - b.bits || a.size - b.size);
 }
 
 // The usual pick first; Q4_K_M is the common balance of size and quality.
@@ -74,6 +123,7 @@ export function recommendVariant(variants, extra, moe, budget) {
 
 // Copies of the same weights in other runtimes' formats: not what PyTorch / diffusers / vLLM load.
 const OTHER_RUNTIME = /(^|\/)(onnx|openvino|coreml|flax|tf|tensorflow|tflite|mlx|executorch)(\/|$)/i;
+const COPIES = /^(original|metal)\//i;
 const TRAINING = /(^|\/)(optimizer|training_args|scheduler\.pt|rng_state)/i;
 
 // Small files every pick wants: configs, tokenizer, licence, card.
@@ -98,7 +148,11 @@ function singleFileCheckpoint(files) {
 export function standardWeights(files) {
 	const single = singleFileCheckpoint(files);
 	if (single) return single;
-	const w = files.filter((f) => f.weight && !isGGUF(f.path) && !OTHER_RUNTIME.test(f.path) && !TRAINING.test(f.path));
+	let w = files.filter((f) => f.weight && !isGGUF(f.path) && !auxLabel(f.path) && !OTHER_RUNTIME.test(f.path) && !TRAINING.test(f.path));
+	// gpt-oss and Llama keep extra copies of the weights in original/ (and metal/): one copy is
+	// enough, unless that is the only one.
+	const top = w.filter((f) => !COPIES.test(f.path));
+	if (top.length) w = top;
 	const st = w.filter((f) => f.path.endsWith('.safetensors'));
 	let pick = st.length ? st : w.filter((f) => /\.(bin|pt|pth|ckpt)$/.test(f.path));
 	const variantRe = /\.(fp16|bf16)(?=\.safetensors$)/;

@@ -30,11 +30,10 @@
 				class:warn={s.space.fill > s.space.max_fill - 0.05}
 				title="Pool fill now; downloads stop before {pct(s.space.max_fill)}"
 			>
-				pool {pct(s.space.fill)} · room {bytes(Math.max(s.space.room - s.pending_bytes, 0))}
+				pool {pct(s.space.fill)} · room after queue {bytes(Math.max(s.space.room - s.pending_bytes, 0))}
 				<span class="bar"><span style="width:{Math.min(s.space.fill / s.space.max_fill, 1) * 100}%"></span></span>
 			</span>
 			{#if !s.hf_token}<span class="warn" title="Gated repos will fail">no HF token</span>{/if}
-			{#if !s.civitai_token}<span class="warn" title="Some Civitai files need a key">no Civitai key</span>{/if}
 			<span class="user">{s.user}</span>
 		</div>
 	{:else if status.error}

@@ -289,3 +289,98 @@ func (s *Store) PendingBytes(ctx context.Context) (int64, error) {
 	  WHERE i.status IN ('queued','running') AND f.status != 'done'`).Scan(&n)
 	return n, err
 }
+
+// Existing returns the id of an item for the same source, repo and revision that is not
+// cancelled, so the same pick is not queued twice; 0 if there is none.
+func (s *Store) Existing(ctx context.Context, source, repo, revision string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM items WHERE source=? AND repo=? AND revision=? AND status != 'cancelled'
+	  ORDER BY id DESC LIMIT 1`, source, repo, revision).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// ReplaceFiles makes files the item's pick: files already there keep their state, new ones
+// start pending, the rest are dropped. Dropping a downloaded file is refused; it is on disk
+// and in the manifest. The item goes back to the queue.
+func (s *Store) ReplaceFiles(ctx context.Context, id int64, files []File, fit json.RawMessage) (dropped []string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	want := map[string]bool{}
+	for _, f := range files {
+		want[f.Path] = true
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT path, status FROM files WHERE item_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	have := map[string]bool{}
+	var keepDone []string
+	for rows.Next() {
+		var p, st string
+		if err := rows.Scan(&p, &st); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		have[p] = true
+		if !want[p] {
+			if st == "done" {
+				keepDone = append(keepDone, p)
+			}
+			dropped = append(dropped, p)
+		}
+	}
+	rows.Close()
+	if len(keepDone) > 0 {
+		return nil, fmt.Errorf("already downloaded, so they stay: %v", keepDone)
+	}
+	for _, p := range dropped {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE item_id=? AND path=?`, id, p); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range files {
+		if have[f.Path] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO files (item_id, path, url, size, sha256, git_oid) VALUES (?,?,?,?,?,?)`,
+			id, f.Path, f.URL, f.Size, f.SHA256, f.GitOID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE items SET status='queued', error='', fit=?, updated_at=?, finished_at='' WHERE id=?`,
+		string(orEmpty(fit)), now(), id); err != nil {
+		return nil, err
+	}
+	return dropped, tx.Commit()
+}
+
+// Delete forgets an item and its file rows. The caller has made sure nothing of it is on disk
+// but partial files.
+func (s *Store) Delete(ctx context.Context, id int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE item_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM items WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PendingBytesExcept is PendingBytes without one item, for re-checking space when it is edited.
+func (s *Store) PendingBytesExcept(ctx context.Context, id int64) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(f.size),0) FROM files f JOIN items i ON i.id=f.item_id
+	  WHERE i.status IN ('queued','running') AND f.status != 'done' AND i.id != ?`, id).Scan(&n)
+	return n, err
+}
