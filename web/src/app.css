@@ -113,15 +113,16 @@ th.num {
 	white-space: nowrap;
 }
 
-.chip.fits {
+.chip.fits,
+.chip.expert-offload {
 	color: var(--good);
 	border-color: currentColor;
 }
-.chip.offload {
+.chip.cpu-offload {
 	color: var(--mid);
 	border-color: currentColor;
 }
-.chip.too-big {
+.chip.wont-run {
 	color: var(--bad);
 	border-color: currentColor;
 }

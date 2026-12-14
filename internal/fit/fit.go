@@ -1,96 +1,117 @@
-// Package fit estimates whether a set of picked files is realistic to run on the memory budget.
-// It is an estimate from file sizes, labelled as one in the UI, not a promise.
+// Package fit judges whether picked weights run on the user's machines: in VRAM, with MoE
+// experts in system RAM, spilling to the CPU, or not at all.
 package fit
 
 import (
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/OptoCloud/ModelVault/internal/catalog"
 )
 
-const Headroom = 1.15 // KV cache and runtime buffers at modest context
+const (
+	Headroom   = 1.15    // KV cache and runtime buffers at modest context
+	OSReserve  = 8 << 30 // system RAM the OS and the runtime keep for themselves
+	moeDefault = 0.15    // share of an MoE that is active per token, when the name does not say
+)
 
 type Verdict string
 
 const (
-	Fits    Verdict = "fits"    // weights plus headroom fit the budget
-	Offload Verdict = "offload" // a MoE that fits if experts live in system RAM
-	TooBig  Verdict = "too-big"
-	NA      Verdict = "n/a" // no weights (datasets, docs-only picks)
+	Fits    Verdict = "fits"           // all in VRAM
+	Experts Verdict = "expert-offload" // MoE: shared layers in VRAM, experts in RAM; still quick
+	CPU     Verdict = "cpu-offload"    // dense model spilling into RAM: runs, slowly
+	WontRun Verdict = "wont-run"
+	NA      Verdict = "n/a"
 )
+
+type Target struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	VRAM int64  `json:"vram_bytes"`
+	RAM  int64  `json:"ram_bytes"`
+}
+
+type Badge struct {
+	Target  string  `json:"target"`
+	Verdict Verdict `json:"verdict"`
+}
 
 type Result struct {
 	WeightBytes   int64   `json:"weight_bytes"`
 	EstimateBytes int64   `json:"estimate_bytes"`
-	BudgetBytes   int64   `json:"budget_bytes"`
 	MoE           bool    `json:"moe"`
-	Verdict       Verdict `json:"verdict"`
+	Badges        []Badge `json:"badges"`
 }
 
-var weightExt = map[string]bool{
-	".safetensors": true, ".gguf": true, ".bin": true, ".pt": true, ".pth": true, ".ckpt": true,
-	".onnx": true, ".pte": true, ".npz": true, ".h5": true, ".msgpack": true, ".tflite": true,
+// Runs reports whether any target can run it at all.
+func (r Result) Runs() bool {
+	for _, b := range r.Badges {
+		if b.Verdict != WontRun && b.Verdict != NA {
+			return true
+		}
+	}
+	return false
 }
 
-// shard suffixes: model-00001-of-00004.gguf, Q4_K_M-00002-of-00003.gguf
-var shardRe = regexp.MustCompile(`-\d{5}-of-\d{5}$`)
+// Judge places weights of one model on one machine. active is the share of an MoE's weights
+// used per token (0 when unknown).
+func Judge(weights int64, moe bool, active float64, t Target) Verdict {
+	if weights == 0 {
+		return NA
+	}
+	need := int64(float64(weights) * Headroom)
+	if need <= t.VRAM {
+		return Fits
+	}
+	if need > t.VRAM+t.RAM-OSReserve {
+		return WontRun
+	}
+	if moe {
+		if active <= 0 || active >= 1 {
+			active = moeDefault
+		}
+		if int64(float64(need)*active*2) <= t.VRAM { // active experts plus the shared layers
+			return Experts
+		}
+	}
+	return CPU
+}
 
-// Estimate takes the picked files (path, size). GGUF picks are grouped into variants (one quant,
-// possibly sharded) and only the largest variant counts: picking Q4 and Q8 archives both but
-// runs one. Everything else that is a weight file is summed (one checkpoint in shards).
-// mmproj projector files ride along with every GGUF variant.
-func Estimate(files map[string]int64, moe bool, budget int64) Result {
-	var other, mmproj int64
-	ggufVariants := map[string]int64{}
-	for p, size := range files {
-		ext := strings.ToLower(path.Ext(p))
-		if !weightExt[ext] {
-			continue
-		}
-		base := strings.ToLower(path.Base(p))
-		if ext == ".gguf" {
-			if strings.Contains(base, "mmproj") {
-				mmproj += size
-				continue
-			}
-			key := path.Dir(p) + "/" + shardRe.ReplaceAllString(strings.TrimSuffix(base, ext), "")
-			ggufVariants[key] += size
-			continue
-		}
-		// training state and duplicate formats of the same weights are not what runs
-		if strings.HasPrefix(base, "optimizer") || strings.HasPrefix(base, "training_args") {
-			continue
-		}
-		other += size
-	}
-	var maxGGUF int64
-	for _, s := range ggufVariants {
-		if s > maxGGUF {
-			maxGGUF = s
+// Weights is what has to be loaded to run a pick: the largest GGUF quant in it (picking Q4 and
+// Q8 archives both but runs one), the main non-GGUF weights, and a vision adapter. Extra copies
+// (original/, onnx/) and other add-ons are archive only.
+func Weights(files []catalog.File) int64 {
+	var gguf, other, mmproj int64
+	for _, c := range catalog.Classify(files, "") {
+		switch {
+		case c.Role == "aux" && c.AuxKind == "mmproj":
+			mmproj = max(mmproj, c.Bytes)
+		case c.Role != "weights" || c.IsCopy:
+		case c.Format == "gguf":
+			gguf = max(gguf, c.Bytes)
+		default:
+			other += c.Bytes
 		}
 	}
-	if maxGGUF > 0 {
-		maxGGUF += mmproj
+	w := max(gguf, other)
+	if w > 0 {
+		w += mmproj
 	}
-	w := max(other, maxGGUF)
-	r := Result{WeightBytes: w, BudgetBytes: budget, MoE: moe}
-	if w == 0 {
-		r.Verdict = NA
-		return r
-	}
-	r.EstimateBytes = int64(float64(w) * Headroom)
-	switch {
-	case r.EstimateBytes <= budget:
-		r.Verdict = Fits
-	case moe && r.EstimateBytes <= 2*budget:
-		r.Verdict = Offload
-	default:
-		r.Verdict = TooBig
+	return w
+}
+
+func Estimate(files []catalog.File, moe bool, active float64, targets []Target) Result {
+	w := Weights(files)
+	r := Result{WeightBytes: w, EstimateBytes: int64(float64(w) * Headroom), MoE: moe}
+	for _, t := range targets {
+		r.Badges = append(r.Badges, Badge{Target: t.Name, Verdict: Judge(w, moe, active, t)})
 	}
 	return r
 }
 
-var moeName = regexp.MustCompile(`(?i)(^|[-_])a\d+(\.\d+)?b([-_]|$)|(^|[-_])\d+x\d+(\.\d+)?b([-_]|$)|moe`)
+var moeName = regexp.MustCompile(`(?i)(^|[-_])a\d+(\.\d+)?b([-_]|$)|(^|[-_])\d+x\d+(\.\d+)?b([-_]|$)|moe|gpt-oss`)
 
 // LooksMoE uses what the Hub tells us: config.json expert counts, tags, or the A3B/8x7B naming.
 func LooksMoE(repo string, tags []string, cfg map[string]any) bool {

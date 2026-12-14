@@ -18,6 +18,7 @@ import (
 	"github.com/OptoCloud/ModelVault/internal/config"
 	"github.com/OptoCloud/ModelVault/internal/fetch"
 	"github.com/OptoCloud/ModelVault/internal/hf"
+	"github.com/OptoCloud/ModelVault/internal/migrate"
 	"github.com/OptoCloud/ModelVault/internal/store"
 	"github.com/OptoCloud/ModelVault/web"
 )
@@ -26,29 +27,49 @@ var version = "dev"
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if len(os.Args) > 1 && os.Args[1] == "version" {
+	cmd := ""
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+	var err error
+	switch cmd {
+	case "version":
 		os.Stdout.WriteString(version + "\n")
 		return
+	case "", "serve":
+		err = serve(log)
+	case "migrate":
+		err = migrateCmd(log)
+	case "relink":
+		err = relinkCmd(log)
+	default:
+		err = errors.New("usage: modelvault [serve|migrate|relink|version]")
 	}
-	if err := run(log); err != nil {
+	if err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+type app struct {
+	cfg    *config.Config
+	store  *store.Store
+	worker *fetch.Worker
+	srv    *api.Server
+}
+
+func setup(log *slog.Logger, open func(string) (*store.Store, error)) (*app, error) {
 	cfg, err := config.Load()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if st, err := os.Stat(cfg.Root); err != nil || !st.IsDir() {
-		return errors.New("archive root " + cfg.Root + " is not a directory (is the mount there?)")
+		return nil, errors.New("archive root " + cfg.Root + " is not a directory (is the mount there?)")
 	}
-	st, err := store.Open(cfg.DB)
+	st, err := open(cfg.DB)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer st.Close()
 
 	// No overall timeout: a 50 GB file takes hours. Stalls are caught by the worker's watchdog.
 	transport := &http.Transport{
@@ -59,9 +80,7 @@ func run(log *slog.Logger) error {
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConnsPerHost:   4,
 	}
-	client := &http.Client{Transport: transport}
-	ua := &uaTransport{next: transport, ua: "ModelVault/" + version}
-	client.Transport = ua
+	client := &http.Client{Transport: &uaTransport{next: transport, ua: "ModelVault/" + version}}
 
 	hfc := &hf.Client{Endpoint: cfg.HFEndpoint, Token: cfg.HFToken, HTTP: client}
 	cvc := &civitai.Client{Endpoint: cfg.CivitaiAPI, Token: cfg.CivitaiToken, HTTP: client}
@@ -70,27 +89,73 @@ func run(log *slog.Logger) error {
 		Space: fetch.Space{Root: cfg.Root, PoolBytes: cfg.PoolBytes, MaxFill: cfg.MaxFill},
 	})
 	srv := &api.Server{Cfg: cfg, Store: st, Worker: worker, HF: hfc, Civitai: cvc, UI: web.FS(), Log: log}
+	return &app{cfg, st, worker, srv}, nil
+}
+
+func serve(log *slog.Logger) error {
+	a, err := setup(log, store.Open)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	done := make(chan struct{})
-	go func() { worker.Run(ctx); close(done) }()
+	go func() { a.worker.Run(ctx); close(done) }()
+	go a.worker.Export(ctx)
 
-	hs := &http.Server{Addr: cfg.Addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{Addr: a.cfg.Addr, Handler: a.srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	log.Info("listening", "addr", cfg.Addr, "root", cfg.Root, "version", version,
-		"budget_gib", cfg.BudgetBytes>>30, "max_fill", cfg.MaxFill, "no_auth", cfg.NoAuth)
+	log.Info("listening", "addr", a.cfg.Addr, "root", a.cfg.Root, "version", version,
+		"max_fill", a.cfg.MaxFill, "no_auth", a.cfg.NoAuth)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	<-done
 	return nil
+}
+
+// migrateCmd moves a 0.3 archive to the hash store. Run it with the service stopped.
+func migrateCmd(log *slog.Logger) error {
+	legacy := false
+	a, err := setup(log, func(p string) (*store.Store, error) {
+		st, l, err := store.OpenAny(p)
+		legacy = l
+		return st, err
+	})
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	if !legacy {
+		log.Info("nothing to migrate: the catalog is already 0.4")
+		return nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	rep, err := migrate.Run(ctx, a.store, a.worker, a.srv.DescribeLegacy, log)
+	log.Info("migrate", "items", rep.Items, "moved", rep.Moved, "moved_gib", rep.Bytes>>30,
+		"already_stored", rep.Already, "missing", rep.Missing, "partials", rep.Partials)
+	return err
+}
+
+// relinkCmd rebuilds library/ from the catalog.
+func relinkCmd(log *slog.Logger) error {
+	a, err := setup(log, store.Open)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	n, err := a.worker.Relink(context.Background())
+	log.Info("relink", "links", n)
+	return err
 }
 
 type uaTransport struct {

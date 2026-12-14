@@ -21,10 +21,13 @@
 	<nav>
 		<a href="/" class:active={page.url.pathname === '/'}>Search</a>
 		<a href="/queue" class:active={page.url.pathname.startsWith('/queue')}>Queue &amp; library</a>
+		<a href="/settings" class:active={page.url.pathname.startsWith('/settings')}>Machines</a>
 	</nav>
 	{#if s}
 		<div class="meters">
-			<span title="Memory budget for 'realistic to run'">budget {bytes(s.budget_bytes)}</span>
+			<a class="machines" href="/settings" title="The machines picks are judged against">
+				{(s.targets ?? []).map((t) => t.name).join(', ') || 'no machines set'}
+			</a>
 			<span
 				class="pool"
 				class:warn={s.space.fill > s.space.max_fill - 0.05}
@@ -102,6 +105,9 @@
 		color: var(--bad);
 	}
 	.user {
+		color: inherit;
+	}
+	.machines {
 		color: inherit;
 	}
 	main {

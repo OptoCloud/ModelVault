@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -77,6 +76,30 @@ func newWorker(t *testing.T, root string) (*Worker, *store.Store) {
 	return w, st
 }
 
+// pick saves a revision with these files and queues all of them.
+func pick(t *testing.T, st *store.Store, repo, rev string, files []store.RevFile) *store.Pick {
+	t.Helper()
+	ctx := context.Background()
+	revID, err := st.SaveRevision(ctx, store.RevisionInput{Source: "hf", ExtID: repo, Owner: strings.Split(repo, "/")[0],
+		Title: repo, RepoType: "model", Ref: rev, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, f := range files {
+		paths = append(paths, f.Path)
+	}
+	id, err := st.CreatePick(ctx, revID, "llm", "llm/hf/"+repo+"@"+rev[:12], "test", false, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.GetPick(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestDownloadResumesAndVerifies(t *testing.T) {
 	big := make([]byte, 9<<20)
 	for i := range big {
@@ -91,39 +114,90 @@ func TestDownloadResumesAndVerifies(t *testing.T) {
 	root := t.TempDir()
 	w, st := newWorker(t, root)
 	ctx := context.Background()
-	id, err := st.Create(ctx, &store.Item{Source: "hf", RepoType: "model", Repo: "a/b", Ref: "main",
-		Revision: strings.Repeat("a", 40), Title: "a/b", Kind: "llm", Dest: "llm/hf/a/b@aaaaaaaaaaaa"},
-		[]store.File{
-			{Path: "w.safetensors", URL: srv.URL + "/w.safetensors", Size: int64(len(big)), SHA256: sum(big)},
-			{Path: "config.json", URL: srv.URL + "/config.json", Size: int64(len(small)), GitOID: gitOID(small)},
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	it, _ := st.Get(ctx, id)
+	p := pick(t, st, "a/b", strings.Repeat("a", 40), []store.RevFile{
+		{Path: "w.safetensors", URL: srv.URL + "/w.safetensors", Size: int64(len(big)), SHA256: sum(big)},
+		{Path: "config.json", URL: srv.URL + "/config.json", Size: int64(len(small)), GitOID: gitOID(small)},
+	})
 	start := time.Now()
-	w.process(ctx, it)
+	w.process(ctx, p)
 	if time.Since(start) > 30*time.Second {
 		t.Fatal("too slow; retry backoff misbehaving")
 	}
-	it, _ = st.Get(ctx, id)
-	if it.Status != "done" {
-		t.Fatalf("status %s: %s %+v", it.Status, it.Error, it.Files)
+	p, _ = st.GetPick(ctx, p.ID)
+	if p.Status != "done" {
+		t.Fatalf("status %s: %s %+v", p.Status, p.Error, p.Files)
 	}
-	got, err := os.ReadFile(filepath.Join(root, it.Dest, "w.safetensors"))
-	if err != nil || sum(got) != sum(big) {
-		t.Fatalf("archived file wrong: %v", err)
+	// bytes in store/ab/<sha>, read-only, under their hash
+	blob := filepath.Join(root, "store", sum(big)[:2], sum(big))
+	bst, err := os.Stat(blob)
+	if err != nil || bst.Mode().Perm() != 0o444 {
+		t.Fatalf("blob: %v %v", err, bst)
 	}
-	var m Manifest
-	b, err := os.ReadFile(filepath.Join(root, it.Dest, "MANIFEST.json"))
-	if err != nil || json.Unmarshal(b, &m) != nil || len(m.Files) != 2 {
-		t.Fatalf("manifest: %v %s", err, b)
+	// the git-only file is stored under the SHA-256 we computed
+	if _, err := os.Stat(filepath.Join(root, "store", sum(small)[:2], sum(small))); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, it.Dest, partialDir)); !os.IsNotExist(err) {
-		t.Fatalf(".partial left behind: %v", err)
+	// upstream names in library/ are the same inodes
+	lst, err := os.Stat(filepath.Join(root, "library", p.Dest, "w.safetensors"))
+	if err != nil || !os.SameFile(bst, lst) {
+		t.Fatalf("library link is not the blob: %v", err)
 	}
-	if bad, err := w.Verify(ctx, id); err != nil || len(bad) != 0 {
+	if ents, _ := os.ReadDir(filepath.Join(root, ".partial")); len(ents) != 0 {
+		t.Fatalf(".partial left behind: %v", ents)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "catalog.json")); err != nil || !strings.Contains(string(b), sum(big)) {
+		t.Fatalf("catalog.json: %v %s", err, b)
+	}
+	if bad, err := w.Verify(ctx, p.ID); err != nil || len(bad) != 0 {
 		t.Fatalf("verify: %v %v", bad, err)
+	}
+}
+
+func TestSameBytesFetchedOnce(t *testing.T) {
+	body := []byte("shared weights")
+	var hits atomic.Int32
+	inner := server(t, map[string][]byte{"/x": body, "/y": body}, nil)
+	defer inner.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, inner.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	w, st := newWorker(t, root)
+	ctx := context.Background()
+	a := pick(t, st, "a/one", strings.Repeat("1", 40), []store.RevFile{{Path: "m.gguf", URL: srv.URL + "/x", Size: int64(len(body)), SHA256: sum(body)}})
+	b := pick(t, st, "b/two", strings.Repeat("2", 40), []store.RevFile{{Path: "copy.gguf", URL: srv.URL + "/y", Size: int64(len(body)), SHA256: sum(body)}})
+	w.process(ctx, a)
+	w.process(ctx, b)
+	if hits.Load() != 1 {
+		t.Fatalf("fetched %d times, want once", hits.Load())
+	}
+	a1, _ := os.Stat(filepath.Join(root, "library", a.Dest, "m.gguf"))
+	b1, _ := os.Stat(filepath.Join(root, "library", b.Dest, "copy.gguf"))
+	if a1 == nil || b1 == nil || !os.SameFile(a1, b1) {
+		t.Fatal("both names should be the one stored blob")
+	}
+}
+
+func TestUnlinkKeepsBlob(t *testing.T) {
+	body := []byte("keep me")
+	srv := server(t, map[string][]byte{"/x": body}, nil)
+	defer srv.Close()
+	root := t.TempDir()
+	w, st := newWorker(t, root)
+	ctx := context.Background()
+	p := pick(t, st, "a/b", strings.Repeat("c", 40), []store.RevFile{{Path: "sub/m.gguf", URL: srv.URL + "/x", Size: int64(len(body)), SHA256: sum(body)}})
+	w.process(ctx, p)
+	w.Unlink(p.Dest, "sub/m.gguf", sum(body))
+	if _, err := os.Stat(filepath.Join(root, "library", "llm")); !os.IsNotExist(err) {
+		t.Fatalf("empty library dirs left: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "store", sum(body)[:2], sum(body))); err != nil {
+		t.Fatal("blob went with the link")
+	}
+	if n, err := w.Relink(ctx); err != nil || n != 1 {
+		t.Fatalf("relink: %d %v", n, err)
 	}
 }
 
@@ -135,13 +209,25 @@ func TestHashMismatchNeverLands(t *testing.T) {
 	w, st := newWorker(t, root)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	id, _ := st.Create(ctx, &store.Item{Source: "hf", RepoType: "model", Repo: "a/b", Ref: "main",
-		Revision: strings.Repeat("b", 40), Title: "a/b", Kind: "llm", Dest: "llm/x"},
-		[]store.File{{Path: "x.bin", URL: srv.URL + "/x.bin", Size: int64(len(body)), SHA256: sum([]byte("other"))}})
-	it, _ := st.Get(ctx, id)
-	w.process(ctx, it) // retries back off for longer than the context; cancelled is fine
-	if _, err := os.Stat(filepath.Join(root, "llm/x/x.bin")); !os.IsNotExist(err) {
-		t.Fatal("a file with the wrong hash took its final name")
+	other := sum([]byte("other"))
+	p := pick(t, st, "a/b", strings.Repeat("b", 40), []store.RevFile{{Path: "x.bin", URL: srv.URL + "/x.bin", Size: int64(len(body)), SHA256: other}})
+	w.process(ctx, p) // retries back off for longer than the context; cancelled is fine
+	for _, sha := range []string{other, sum(body)} {
+		if _, err := os.Stat(filepath.Join(root, "store", sha[:2], sha)); !os.IsNotExist(err) {
+			t.Fatal("bytes with the wrong hash entered the store")
+		}
+	}
+}
+
+func TestBlobPathRefusesNonHashes(t *testing.T) {
+	w := &Worker{Root: "/r"}
+	for _, bad := range []string{"", "../etc", strings.Repeat("g", 64), strings.Repeat("a", 63)} {
+		if _, err := w.BlobPath(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+	if p, _ := w.BlobPath(strings.Repeat("AB", 32)); p != "/r/store/ab/"+strings.Repeat("ab", 32) {
+		t.Fatalf("got %s", p)
 	}
 }
 

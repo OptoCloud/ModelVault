@@ -20,7 +20,6 @@ type Config struct {
 	CivitaiAPI     string
 	PoolBytes      int64   // usable size of the pool under Root; 0 = use the filesystem's own size
 	MaxFill        float64 // refuse a download that would take the pool past this fraction
-	BudgetBytes    int64   // default memory ceiling for "realistic to run"
 	TrustedProxies []netip.Prefix
 	UserHeader     string
 	NoAuth         bool // development only: every request is user "dev"
@@ -49,11 +48,6 @@ func Load() (*Config, error) {
 	if c.MaxFill, err = strconv.ParseFloat(env("MODELVAULT_MAX_FILL", "0.70"), 64); err != nil || c.MaxFill <= 0 || c.MaxFill > 1 {
 		return nil, fmt.Errorf("MODELVAULT_MAX_FILL must be a fraction in (0, 1]")
 	}
-	gb, err := strconv.ParseFloat(env("MODELVAULT_MEMORY_BUDGET_GB", "96"), 64)
-	if err != nil || gb <= 0 {
-		return nil, fmt.Errorf("MODELVAULT_MEMORY_BUDGET_GB must be a positive number")
-	}
-	c.BudgetBytes = int64(gb * (1 << 30))
 	for _, s := range strings.Fields(strings.ReplaceAll(env("MODELVAULT_TRUSTED_PROXIES", ""), ",", " ")) {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {

@@ -11,6 +11,8 @@
 	let detail = $state(null);
 	let notes = $state({}); // per-item action results
 	let filter = $state('current');
+	let grouped = $state(false);
+	let editing = $state(null); // model correction form for the open item
 
 	async function load() {
 		try {
@@ -52,11 +54,44 @@
 
 	async function toggle(it) {
 		open = open === it.id ? null : it.id;
+		editing = null;
 		detail = open != null ? await get(`/api/items/${open}`) : null;
 	}
 
+	function editModel(it) {
+		const m = it.model ?? {};
+		editing = {
+			model: m.name ?? it.repo,
+			family: m.family ?? '',
+			relation: m.relation ?? 'original',
+			params: m.params_total ? +(m.params_total / 1e9).toFixed(2) : '',
+			active: m.params_active ? +(m.params_active / 1e9).toFixed(2) : '',
+			moe: !!m.moe
+		};
+	}
+	async function saveModel(it) {
+		notes[it.id] = '…';
+		try {
+			await post(`/api/repos/${it.repo_id}/model`, {
+				model: editing.model,
+				family: editing.family,
+				relation: editing.relation,
+				params_total: Math.round((Number(editing.params) || 0) * 1e9),
+				params_active: Math.round((Number(editing.active) || 0) * 1e9),
+				moe: editing.moe
+			});
+			editing = null;
+			notes[it.id] = '';
+			await load();
+		} catch (e) {
+			notes[it.id] = e.message;
+		}
+	}
+	const RELATIONS = ['original', 'quantized', 'finetune', 'merge', 'adapter', 'derivative'];
+	const relationText = { quantized: 'quantized from', finetune: 'finetune of', merge: 'merge of', adapter: 'adapter for', derivative: 'modified from' };
+
 	const active = (i) => i.status === 'queued' || i.status === 'running';
-	const shown = $derived(
+	const filtered = $derived(
 		filter === 'current'
 			? items.filter((i) => i.status !== 'cancelled')
 			: filter === 'all'
@@ -67,6 +102,22 @@
 						? items.filter(hasUpdate)
 						: items.filter((i) => i.status === filter)
 	);
+
+	// Grouped by model: every repo of one model (original, quants, finetunes) together.
+	const modelOf = (i) => i.model?.name ?? i.repo;
+	const shown = $derived(
+		grouped ? [...filtered].sort((a, b) => modelOf(a).localeCompare(modelOf(b)) || a.id - b.id) : filtered
+	);
+	const groupSize = $derived.by(() => {
+		const g = {};
+		for (const i of shown) {
+			const k = modelOf(i);
+			g[k] = g[k] ?? { n: 0, bytes: 0 };
+			g[k].n++;
+			g[k].bytes += i.total_bytes;
+		}
+		return g;
+	});
 
 	// What is left to fetch, and how long that takes at the current speed.
 	const queue = $derived.by(() => {
@@ -92,13 +143,11 @@
 		return Math.min((it.done_bytes + (it.in_flight ?? 0)) / it.total_bytes, 1);
 	}
 
-	const meta = (it) => (typeof it.meta === 'string' ? JSON.parse(it.meta) : it.meta) ?? {};
-
 	function hubType(it) {
 		return it.repo_type === 'dataset' ? 'dataset' : 'model';
 	}
 	function revHref(it) {
-		if (it.source !== 'hf') return meta(it).page ?? null;
+		if (it.source !== 'hf') return it.page || null;
 		return `https://huggingface.co/${it.repo_type === 'dataset' ? 'datasets/' : ''}${it.repo}/tree/${it.revision}`;
 	}
 	function editHref(it) {
@@ -126,6 +175,7 @@
 	{#if clearable.length}
 		<button onclick={clearCancelled} title="Forget cancelled items that have nothing downloaded; their partial files are cleared">Clear cancelled ({clearable.length})</button>
 	{/if}
+	<label class="small"><input type="checkbox" bind:checked={grouped} /> group by model</label>
 	<select bind:value={filter} aria-label="Filter">
 		<option value="current">all but cancelled</option>
 		<option value="active">queued and running</option>
@@ -153,15 +203,28 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each shown as it (it.id)}
-				{@const fit = typeof it.fit === 'string' ? JSON.parse(it.fit) : it.fit}
-				{@const m = meta(it)}
+			{#each shown as it, idx (it.id)}
+				{#if grouped && (idx === 0 || modelOf(shown[idx - 1]) !== modelOf(it))}
+					<tr class="group">
+						<td colspan="5">
+							<strong>{modelOf(it)}</strong>
+							<span class="muted small">
+								{#if it.model?.family}{it.model.family} family · {/if}{groupSize[modelOf(it)].n} item(s) · {bytes(groupSize[modelOf(it)].bytes)}
+							</span>
+						</td>
+					</tr>
+				{/if}
 				<tr>
 					<td>
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
 						<div class="pick">{it.summary}</div>
+						{#if it.model && it.model.name !== it.repo && !grouped}
+							<div class="muted small">{relationText[it.model.relation] ?? it.model.relation} {it.model.name}</div>
+						{/if}
 						<div class="muted small">
 							<span class="chip">{it.kind}</span>
+							{#if it.archive_only}<span class="chip" title="Kept for the archive, not judged as runnable">archive only</span>{/if}
+							{#if it.owner_role !== 'community'}<span class="chip" title="{it.owner} is a known {it.owner_role}">{it.owner_role}</span>{/if}
 							{#if revHref(it)}<a class="mono" href={revHref(it)} target="_blank" rel="noreferrer noopener" title="This revision upstream">{it.revision.slice(0, 12)}</a>{:else}<span class="mono">{it.revision.slice(0, 12)}</span>{/if}
 							· {ago(it.created_at)}
 							{#if it.follow}· updates checked {it.checked_at ? ago(it.checked_at) : 'not yet'}, next {nextCheck(it)}{/if}
@@ -183,9 +246,9 @@
 					</td>
 					<td class="num">
 						{bytes(it.total_bytes)}
-						<div class="muted small">{it.file_count}{#if m.repo_files} of {m.repo_files}{/if} files</div>
+						<div class="muted small">{it.file_count}{#if it.repo_files} of {it.repo_files}{/if} files</div>
 					</td>
-					<td><FitBadge {fit} /></td>
+					<td>{#if !it.archive_only}<FitBadge fit={it.fit} compact />{/if}</td>
 					<td class="actions">
 						{#if it.source === 'hf'}<a class="button" href={editHref(it)} title="Change which files of this revision are fetched">Edit files</a>{/if}
 						{#if active(it)}
@@ -205,17 +268,49 @@
 					<tr class="detail">
 						<td colspan="5">
 							<div class="small row">
-								<span>Stored at <code>{detail.dest}/</code></span>
-								{#if m.page}<a href={m.page} target="_blank" rel="noreferrer noopener">upstream page ↗</a>{/if}
+								<span title="Hardlinks with the upstream names; the bytes live once in store/, named by their SHA-256">Library: <code>library/{detail.dest}/</code></span>
+								{#if it.page}<a href={it.page} target="_blank" rel="noreferrer noopener">upstream page ↗</a>{/if}
 								<span class="spacer"></span>
 								{#if it.status === 'done'}
 									<button onclick={() => act(it, 'check')} title="Ask upstream for the latest revision now">Check for update now</button>
 								{/if}
+								<label title="Kept for the archive; not judged against your machines">
+									<input type="checkbox" checked={it.archive_only} onchange={(e) => act(it, e.currentTarget.checked ? 'archive' : 'unarchive')} />
+									archive only
+								</label>
 								<label title="Check upstream every 6 h and offer newer revisions">
 									<input type="checkbox" checked={it.follow} onchange={(e) => act(it, e.currentTarget.checked ? 'follow' : 'unfollow')} />
 									tell me about updates
 								</label>
 							</div>
+							<div class="small row model">
+								{#if editing}
+									<label>model <input type="text" bind:value={editing.model} size="30" /></label>
+									<label>family <input type="text" bind:value={editing.family} size="12" /></label>
+									<label>is
+										<select bind:value={editing.relation}>{#each RELATIONS as r}<option value={r}>{r}</option>{/each}</select>
+									</label>
+									<label>params (B) <input type="number" step="0.1" min="0" bind:value={editing.params} style="width:5rem" /></label>
+									<label>active (B) <input type="number" step="0.1" min="0" bind:value={editing.active} style="width:5rem" /></label>
+									<label><input type="checkbox" bind:checked={editing.moe} /> mixture of experts</label>
+									<button onclick={() => saveModel(it)}>Save</button>
+									<button onclick={() => (editing = null)}>Cancel</button>
+								{:else}
+									<span>
+										Model: <strong>{it.model?.name ?? it.repo}</strong>
+										{#if it.model}
+											· {it.model.family || 'no family'} · {it.model.relation}
+											{#if it.model.params_total} · {(it.model.params_total / 1e9).toFixed(1)}B params{/if}
+											{#if it.model.params_active} ({(it.model.params_active / 1e9).toFixed(1)}B active){/if}
+											{#if it.model.moe} · MoE{/if}
+											{#if it.model.license} · {it.model.license}{/if}
+											{#if it.model.edited} · <span title="Corrected by hand; upstream guesses no longer change it">edited</span>{/if}
+										{/if}
+									</span>
+									<button onclick={() => editModel(it)} title="Correct what the catalog guessed about the model behind this repo">Correct</button>
+								{/if}
+							</div>
+							{#if !it.archive_only && it.fit?.badges?.length}<div class="small"><FitBadge fit={it.fit} /></div>{/if}
 							<table>
 								<tbody>
 									{#each detail.files as f (f.path)}
@@ -223,7 +318,7 @@
 											<td class="mono">{f.path}</td>
 											<td>{f.status === 'done' ? '✓ verified' : f.status}{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
 											<td class="num">{bytes(f.size)}</td>
-											<td class="mono muted">{(f.got_sha256 || f.sha256 || f.git_oid || '').slice(0, 12)}</td>
+											<td class="mono muted" title={f.blob ? `store/${f.blob.slice(0, 2)}/${f.blob}` : 'hash published upstream'}>{(f.blob || f.sha256 || f.git_oid || '').slice(0, 12)}</td>
 										</tr>
 									{/each}
 								</tbody>
@@ -313,6 +408,15 @@
 	}
 	tr.detail > td {
 		background: var(--card);
+	}
+	tr.group > td {
+		padding-top: 1rem;
+		border-bottom: 2px solid var(--line);
+	}
+	.model {
+		margin: 0.5rem 0;
+		gap: 0.6rem;
+		flex-wrap: wrap;
 	}
 	td.mono {
 		word-break: break-all;

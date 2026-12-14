@@ -3,9 +3,9 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.js';
-	import { bytes, verdictLabel } from '#lib/format.js';
+	import { bytes, verdictShort, verdictHelp } from '#lib/format.js';
 	import { status, refreshStatus } from '#lib/status.svelte.js';
-	import { fitOf, plainQuality, ggufVariants, addons, addonVariant, recommendVariant, smallFiles, standardWeights } from '#lib/pick.js';
+	import { verdicts, plainQuality, ggufVariants, addons, addonVariant, recommendVariant, smallFiles, standardWeights } from '#lib/pick.js';
 	import FitBadge from '#lib/FitBadge.svelte';
 
 	const type = page.url.searchParams.get('type') ?? 'model';
@@ -26,7 +26,7 @@
 	let filter = $state('');
 	let kind = $state('other');
 	let follow = $state(true);
-	let override = $state(false);
+	let archiveOnly = $state(false);
 	let fit = $state(null);
 	let queuing = $state(false);
 	let queueError = $state('');
@@ -36,11 +36,12 @@
 	const variants = $derived(ggufVariants(files, params));
 	const extras = $derived(addons(files));
 	const standard = $derived(standardWeights(files));
-	const budget = $derived(status.data?.budget_bytes ?? 96 * 2 ** 30);
+	const targets = $derived(status.data?.targets ?? []);
 	const moe = $derived(data?.moe ?? false);
+	const active = $derived(data?.active ?? 0);
 	const addonPaths = (a) => addonVariant(a, addonSel[a.key]).paths;
 	const extra = $derived(extras.filter((a) => addonOn[a.key]).reduce((t, a) => t + addonVariant(a, addonSel[a.key]).size, 0));
-	const recommended = $derived(recommendVariant(variants, extra, moe, budget));
+	const recommended = $derived(recommendVariant(variants, extra, moe, active, targets));
 	const allSize = $derived(files.reduce((a, f) => a + f.size, 0));
 	const standardSize = $derived(
 		files.filter((f) => standard.includes(f.path) || (!f.weight && f.size < 50 * 1024 * 1024)).reduce((a, f) => a + f.size, 0)
@@ -60,6 +61,7 @@
 				existing = it;
 				kind = it.kind;
 				follow = it.follow;
+				archiveOnly = it.archive_only;
 				picked = new Set(it.files.map((f) => f.path));
 				for (const a of extras) {
 					const v = a.variants.find((v) => v.paths.every((p) => picked.has(p)));
@@ -134,17 +136,23 @@
 		for (const f of files) if (picked.has(f.path)) sizes[f.path] = f.size;
 		const k = kind;
 		const m = moe;
+		const a = active;
 		untrack(() => {
 			clearTimeout(fitTimer);
 			fitTimer = setTimeout(async () => {
 				try {
-					fit = await post('/api/fit', { repo, kind: k, moe: m, files: sizes });
+					fit = await post('/api/fit', { kind: k, moe: m, active: a, files: sizes });
 				} catch {
 					fit = null;
 				}
 			}, 150);
 		});
 	});
+
+	const runsNowhere = $derived(
+		!!fit && fit.weight_bytes > 0 && (fit.badges ?? []).length > 0 && fit.badges.every((b) => b.verdict === 'wont-run')
+	);
+	const relationText = { quantized: 'A quantized copy', finetune: 'A finetune', merge: 'A merge', derivative: 'A modified version', adapter: 'An adapter' };
 
 	const room = $derived(
 		status.data ? Math.max(status.data.space.room - status.data.pending_bytes, 0) : Infinity
@@ -155,7 +163,7 @@
 		queueError = '';
 		try {
 			if (editId) {
-				await post(`/api/items/${editId}/files`, { paths: [...picked], override });
+				await post(`/api/items/${editId}/files`, { paths: [...picked], archive_only: archiveOnly });
 				await refreshStatus();
 				goto('/queue');
 				return;
@@ -168,7 +176,7 @@
 				kind,
 				paths: [...picked],
 				follow,
-				override
+				archive_only: archiveOnly
 			});
 			await refreshStatus();
 			goto('/queue');
@@ -201,8 +209,18 @@
 		{#if data.info.pipeline_tag}<span class="chip">{data.info.pipeline_tag}</span>{/if}
 		{#if data.moe}<span class="chip" title="Mixture of experts: only part of it works per word, so it can spill to the CPU">MoE</span>{/if}
 		{#if data.info.gated}<span class="chip" title="Accept the licence on Hugging Face with the account whose token ModelVault uses">gated</span>{/if}
-		{#if data.info.safetensors?.total}<span class="chip">{(data.info.safetensors.total / 1e9).toFixed(1)}B params</span>{/if}
+		{#if data.guess?.params_total}<span class="chip">{(data.guess.params_total / 1e9).toFixed(1)}B params{#if data.guess.params_active}, {(data.guess.params_active / 1e9).toFixed(1)}B active{/if}</span>{/if}
+		{#if data.guess?.license}<span class="chip">{data.guess.license}</span>{/if}
 	</div>
+	{#if data.guess && type === 'model'}
+		<p class="muted lineage">
+			{#if data.guess.relation === 'original' || data.guess.model === repo}
+				{data.guess.family} family, the original model.
+			{:else}
+				{relationText[data.guess.relation] ?? data.guess.relation} of <a href="/hf?repo={encodeURIComponent(data.guess.model)}">{data.guess.model}</a> ({data.guess.family} family).
+			{/if}
+		</p>
+	{/if}
 
 	{#if editId && existing}
 		<p class="card note">Editing item {existing.id} ({existing.status}). Downloaded files stay; files you untick are dropped, new ones are queued.</p>
@@ -218,12 +236,13 @@
 		{#if variants.length}
 			<p class="muted">
 				This model comes in several sizes. Smaller ones need less memory and are a little less accurate.
-				The recommended one is the usual choice that fits your {bytes(budget)} memory budget.
+				The recommended one is the usual choice that runs well on {targets[0]?.name ?? 'your machine'}.
+				<a href="/settings">Your machines</a>
 			</p>
 			<div class="options">
 				{#each [...variants].reverse() as v (v.key)}
-					{@const runs = fitOf(v.size + extra, moe, budget)}
-					<label class="option" class:on={choice === v.key} class:dim={runs === 'too-big'}>
+					{@const vs = verdicts(v.size + extra, moe, active, targets)}
+					<label class="option" class:on={choice === v.key} class:dim={vs.length && vs.every((x) => x.verdict === 'wont-run')}>
 						<input type="radio" name="choice" checked={choice === v.key} onchange={() => choose(v.key)} />
 						<span class="what">
 							<strong>{plainQuality(v.bits) || v.label}</strong>
@@ -231,7 +250,9 @@
 							<span class="muted mono">{v.label}</span>
 						</span>
 						<span class="num">{bytes(v.size)}</span>
-						<span class="runs {runs}">{verdictLabel[runs] ?? ''}</span>
+						<span class="runs">
+							{#each vs as x (x.target)}<span class="chip {x.verdict}" title="{x.target}: {verdictHelp[x.verdict]}">{x.target}: {verdictShort[x.verdict]}</span>{/each}
+						</span>
 					</label>
 				{/each}
 			</div>
@@ -282,13 +303,13 @@
 			<FitBadge {fit} />
 			{#if pickedSize > room}<span class="err">more than the {bytes(room)} of room left on the NAS</span>{/if}
 			<span class="spacer"></span>
-			{#if fit?.verdict === 'too-big'}
-				<label class="err" title="Keep it in the archive even though it will not run on the budget"><input type="checkbox" bind:checked={override} /> download anyway (archive only)</label>
+			{#if runsNowhere}
+				<label class="err" title="Keep it in the archive even though none of your machines can run it"><input type="checkbox" bind:checked={archiveOnly} /> download anyway (archive only)</label>
 			{/if}
 			<button
 				class="primary big"
 				onclick={queue}
-				disabled={queuing || picked.size === 0 || pickedSize > room || (fit?.verdict === 'too-big' && !override) || (existing && !editId)}
+				disabled={queuing || picked.size === 0 || pickedSize > room || (runsNowhere && !archiveOnly) || (existing && !editId)}
 			>
 				{queuing ? 'Saving…' : editId ? 'Save changes' : 'Download'}
 			</button>
@@ -306,7 +327,8 @@
 					{/each}
 				</select>
 			</label>
-			<label title="Check for new revisions every 6 h; fetching them stays your call"><input type="checkbox" bind:checked={follow} /> tell me about updates</label>
+			<label title="Check for new revisions every 6 h; fetching them stays your call"><input type="checkbox" bind:checked={follow} disabled={!!editId} /> tell me about updates</label>
+			<label title="For keeping, not for running: skips the memory check"><input type="checkbox" bind:checked={archiveOnly} /> archive only</label>
 			<form class="row" onsubmit={reload}>
 				<label class="muted" for="ref">revision</label>
 				<input id="ref" type="text" bind:value={ref} size="14" />
@@ -364,7 +386,7 @@
 	}
 	.option {
 		display: grid;
-		grid-template-columns: 1.4rem 1fr auto 13rem;
+		grid-template-columns: 1.4rem 1fr auto auto;
 		align-items: center;
 		gap: 0.6rem;
 		padding: 0.5rem 0.7rem;
@@ -385,14 +407,14 @@
 		gap: 0.5rem;
 		align-items: baseline;
 	}
-	.runs.fits {
-		color: var(--good);
+	.runs {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+		justify-content: flex-end;
 	}
-	.runs.offload {
-		color: var(--mid);
-	}
-	.runs.too-big {
-		color: var(--bad);
+	.lineage {
+		margin: -0.4rem 0 0.8rem;
 	}
 	h3 {
 		font-size: 0.95rem;

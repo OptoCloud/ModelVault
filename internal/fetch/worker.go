@@ -1,5 +1,12 @@
-// Package fetch runs the download queue: one item at a time, files resumed from .part files,
-// every file checked against the hash its source publishes before it takes its final name.
+// Package fetch runs the download queue: one pick at a time, files resumed from .part files,
+// every file checked against the hash its source publishes before it enters the store.
+//
+// Layout under the archive root:
+//
+//	store/ab/abcdef…   the bytes, named by their SHA-256, read-only; nothing else lives here
+//	library/<kind>/…   hardlinks with the upstream names, so tools can load them; rebuildable
+//	.partial/          downloads in progress, named by the hash they should have
+//	catalog.json       hash to model for every finished file; the database's fallback
 package fetch
 
 import (
@@ -7,7 +14,6 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -20,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/OptoCloud/ModelVault/internal/civitai"
@@ -32,7 +39,6 @@ const (
 	attempts     = 6
 	stallTimeout = 2 * time.Minute
 	checkEvery   = 6 * time.Hour
-	partialDir   = ".partial"
 )
 
 type Worker struct {
@@ -47,8 +53,9 @@ type Worker struct {
 	wake     chan struct{}
 	mu       sync.Mutex
 	cancels  map[int64]context.CancelFunc
-	progress map[int64]*atomic.Int64 // bytes of the file in flight, per running item
+	progress map[int64]*atomic.Int64 // bytes of the file in flight, per running pick
 	speed    map[int64]*atomic.Int64 // bytes/s, smoothed
+	exportMu sync.Mutex
 }
 
 func (w *Worker) init() {
@@ -60,6 +67,65 @@ func (w *Worker) init() {
 
 func NewWorker(w *Worker) *Worker { w.init(); return w }
 
+// ---------------------------------------------------------------- paths
+
+func (w *Worker) StoreDir() string   { return filepath.Join(w.Root, "store") }
+func (w *Worker) LibraryDir() string { return filepath.Join(w.Root, "library") }
+func (w *Worker) PartialDir() string { return filepath.Join(w.Root, ".partial") }
+
+func isSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// BlobPath is where bytes with this SHA-256 live: store/ab/abcdef…
+func (w *Worker) BlobPath(sha string) (string, error) {
+	sha = strings.ToLower(sha)
+	if !isSHA256(sha) {
+		return "", fmt.Errorf("not a sha256: %q", sha)
+	}
+	return filepath.Join(w.StoreDir(), sha[:2], sha), nil
+}
+
+// PartPath names a download in progress by what it should hash to, so the same file wanted by
+// two picks is fetched once and a resume finds its bytes whichever pick asks.
+func (w *Worker) PartPath(f store.PickFile) string {
+	switch {
+	case f.SHA256 != "":
+		return filepath.Join(w.PartialDir(), strings.ToLower(f.SHA256)+".part")
+	case f.GitOID != "":
+		return filepath.Join(w.PartialDir(), "git-"+f.GitOID+".part")
+	}
+	h := sha256.Sum256([]byte(f.URL))
+	return filepath.Join(w.PartialDir(), "url-"+hex.EncodeToString(h[:12])+".part")
+}
+
+// LinkPath is the named hardlink of a pick's file in library/.
+func (w *Worker) LinkPath(dest, path string) (string, error) {
+	rel, err := safepath.Rel(dest)
+	if err != nil {
+		return "", err
+	}
+	dir, err := safepath.Under(w.LibraryDir(), rel)
+	if err != nil {
+		return "", err
+	}
+	frel, err := safepath.Rel(path)
+	if err != nil {
+		return "", err
+	}
+	return safepath.Under(dir, frel)
+}
+
+// ---------------------------------------------------------------- queue control
+
 // Wake nudges the loop after something was queued.
 func (w *Worker) Wake() {
 	select {
@@ -68,7 +134,7 @@ func (w *Worker) Wake() {
 	}
 }
 
-// Cancel stops a running item; its .part files stay for a later resume.
+// Cancel stops a running pick; its .part files stay for a later resume.
 func (w *Worker) Cancel(id int64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -79,7 +145,30 @@ func (w *Worker) Cancel(id int64) bool {
 	return false
 }
 
-// Live returns in-flight bytes and speed for a running item.
+// Running reports whether the pick is being fetched right now.
+func (w *Worker) Running(id int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.cancels[id]
+	return ok
+}
+
+// Stop cancels a running pick and waits until the loop has let go of it.
+func (w *Worker) Stop(ctx context.Context, id int64) error {
+	if !w.Cancel(id) {
+		return nil
+	}
+	for w.Running(id) {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("item %d did not stop: %w", id, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+// Live returns in-flight bytes and speed for a running pick.
 func (w *Worker) Live(id int64) (inFlight, bps int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -98,15 +187,15 @@ func (w *Worker) Run(ctx context.Context) {
 	lastCheck := time.Time{}
 	for {
 		for {
-			it, err := w.Store.NextQueued(ctx)
+			p, err := w.Store.NextQueued(ctx)
 			if err != nil {
 				w.Log.Error("queue", "err", err)
 				break
 			}
-			if it == nil || ctx.Err() != nil {
+			if p == nil || ctx.Err() != nil {
 				break
 			}
-			w.process(ctx, it)
+			w.process(ctx, p)
 		}
 		if time.Since(lastCheck) > 10*time.Minute {
 			w.checkUpdates(ctx)
@@ -121,113 +210,83 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-func (w *Worker) process(parent context.Context, it *store.Item) {
+func (w *Worker) process(parent context.Context, p *store.Pick) {
 	ctx, cancel := context.WithCancel(parent)
 	prog, speed := &atomic.Int64{}, &atomic.Int64{}
 	w.mu.Lock()
-	w.cancels[it.ID], w.progress[it.ID], w.speed[it.ID] = cancel, prog, speed
+	w.cancels[p.ID], w.progress[p.ID], w.speed[p.ID] = cancel, prog, speed
 	w.mu.Unlock()
 	defer func() {
 		cancel()
 		w.mu.Lock()
-		delete(w.cancels, it.ID)
-		delete(w.progress, it.ID)
-		delete(w.speed, it.ID)
+		delete(w.cancels, p.ID)
+		delete(w.progress, p.ID)
+		delete(w.speed, p.ID)
 		w.mu.Unlock()
 	}()
 
-	log := w.Log.With("item", it.ID, "repo", it.Repo, "rev", it.Revision)
-	_ = w.Store.SetStatus(parent, it.ID, "running", "")
+	log := w.Log.With("item", p.ID, "repo", p.Repo, "rev", p.Revision)
+	_ = w.Store.SetStatus(parent, p.ID, "running", "")
 	log.Info("start")
 
-	dest, err := w.destDir(it)
-	if err != nil {
-		_ = w.Store.SetStatus(parent, it.ID, "failed", err.Error())
-		return
-	}
 	failed := 0
-	for _, f := range it.Files {
+	for _, f := range p.Files {
 		if f.Status == "done" {
+			if err := w.Link(p.Dest, f.Path, f.Blob); err != nil {
+				log.Warn("relink", "path", f.Path, "err", err)
+			}
 			continue
 		}
 		prog.Store(0)
-		got, err := w.fetchFile(ctx, it, f, dest, prog, speed)
+		sha, err := w.fetchFile(ctx, p, f, prog, speed)
 		if ctx.Err() != nil {
 			if parent.Err() != nil { // shutting down: resume on next start
-				_ = w.Store.SetStatus(context.Background(), it.ID, "queued", "")
+				_ = w.Store.SetStatus(context.Background(), p.ID, "queued", "")
 			} else {
-				_ = w.Store.SetStatus(parent, it.ID, "cancelled", "partial files kept for resume")
+				_ = w.Store.SetStatus(parent, p.ID, "cancelled", "partial files kept for resume")
 			}
 			log.Info("stopped")
 			return
 		}
+		if err == nil {
+			err = w.Link(p.Dest, f.Path, sha)
+		}
 		if err != nil {
 			failed++
 			log.Warn("file failed", "path", f.Path, "err", err)
-			_ = w.Store.SetFile(parent, it.ID, f.Path, "failed", got, err.Error())
+			_ = w.Store.FileFailed(parent, p.ID, f.Path, err.Error())
 			if errors.Is(err, errNoSpace) {
-				_ = w.Store.SetStatus(parent, it.ID, "failed", err.Error())
+				_ = w.Store.SetStatus(parent, p.ID, "failed", err.Error())
 				return
 			}
 			continue
 		}
-		_ = w.Store.SetFile(parent, it.ID, f.Path, "done", got, "")
+		_ = w.Store.FileDone(parent, p.ID, f.Path, sha, f.Size)
 	}
 	if failed > 0 {
-		_ = w.Store.SetStatus(parent, it.ID, "failed", fmt.Sprintf("%d file(s) failed; retry resumes them", failed))
+		_ = w.Store.SetStatus(parent, p.ID, "failed", fmt.Sprintf("%d file(s) failed; retry resumes them", failed))
 		return
 	}
-	if err := w.writeManifest(parent, it.ID, dest); err != nil {
-		_ = w.Store.SetStatus(parent, it.ID, "failed", "manifest: "+err.Error())
-		return
-	}
-	_ = os.Remove(filepath.Join(dest, partialDir)) // only if empty
-	_ = w.Store.SetStatus(parent, it.ID, "done", "")
+	_ = w.Store.SetStatus(parent, p.ID, "done", "")
+	w.Export(parent)
 	log.Info("done")
-}
-
-func (w *Worker) destDir(it *store.Item) (string, error) {
-	rel, err := safepath.Rel(it.Dest)
-	if err != nil {
-		return "", err
-	}
-	d, err := safepath.Under(w.Root, rel)
-	if err != nil {
-		return "", err
-	}
-	return d, os.MkdirAll(d, 0o755)
 }
 
 var errNoSpace = errors.New("not enough room")
 
 type permanent struct{ error }
 
-func (w *Worker) fetchFile(ctx context.Context, it *store.Item, f store.File, dest string, prog, speed *atomic.Int64) (string, error) {
-	rel, err := safepath.Rel(f.Path)
-	if err != nil {
-		return "", err
-	}
-	final, err := safepath.Under(dest, rel)
-	if err != nil {
-		return "", err
-	}
-	part, err := safepath.Under(filepath.Join(dest, partialDir), rel+".part")
-	if err != nil {
-		return "", err
-	}
-
-	// Already there (another pick of the same revision, or a re-verify): check, never overwrite.
-	if _, err := os.Stat(final); err == nil {
-		got, ok, err := verifyFile(final, f)
-		if err != nil {
-			return "", err
+// fetchFile puts a file's bytes into the store, unless they are there already, and returns
+// their SHA-256.
+func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, f store.PickFile, prog, speed *atomic.Int64) (string, error) {
+	if f.SHA256 != "" {
+		if blob, err := w.BlobPath(f.SHA256); err == nil {
+			if _, err := os.Stat(blob); err == nil {
+				return strings.ToLower(f.SHA256), nil // fetched before, for this or another pick
+			}
 		}
-		if !ok {
-			return got, permanent{fmt.Errorf("%s exists with different content; left alone", f.Path)}
-		}
-		return got, nil
 	}
-
+	part := w.PartPath(f)
 	var have int64
 	if st, err := os.Stat(part); err == nil {
 		have = st.Size()
@@ -238,7 +297,6 @@ func (w *Worker) fetchFile(ctx context.Context, it *store.Item, f store.File, de
 		return "", fmt.Errorf("%w: %s needs %s, %s left before the pool passes %.0f%%",
 			errNoSpace, f.Path, human(f.Size-have), human(u.Room), u.MaxFill*100)
 	}
-
 	if err := os.MkdirAll(filepath.Dir(part), 0o755); err != nil {
 		return "", err
 	}
@@ -251,27 +309,112 @@ func (w *Worker) fetchFile(ctx context.Context, it *store.Item, f store.File, de
 			case <-time.After(time.Duration(5<<a) * time.Second):
 			}
 		}
-		got, err := w.download(ctx, it, f, part, prog, speed)
+		sha, err := w.download(ctx, p.Source, f, part, prog, speed)
 		if err == nil {
-			if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
-				return got, err
-			}
-			if err := os.Rename(part, final); err != nil {
-				return got, err
-			}
-			return got, nil
+			return sha, w.Put(part, sha)
 		}
 		lastErr = err
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		var p permanent
-		if errors.As(err, &p) {
-			return got, err
+		var pe permanent
+		if errors.As(err, &pe) {
+			return "", err
 		}
-		w.Log.Info("retrying", "item", it.ID, "path", f.Path, "attempt", a+1, "err", err)
+		w.Log.Info("retrying", "item", p.ID, "path", f.Path, "attempt", a+1, "err", err)
 	}
 	return "", lastErr
+}
+
+// Put moves verified bytes to store/ab/<sha>, read-only. Bytes already there win.
+func (w *Worker) Put(src, sha string) error {
+	blob, err := w.BlobPath(sha)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(blob); err == nil {
+		return os.Remove(src)
+	}
+	if err := os.MkdirAll(filepath.Dir(blob), 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(src, 0o444); err != nil {
+		return err
+	}
+	return os.Rename(src, blob)
+}
+
+// Link gives a stored blob its upstream name in library/. library/ belongs to the app, so a
+// different file at that name is replaced; the blob it pointed at stays in the store.
+func (w *Worker) Link(dest, path, sha string) error {
+	blob, err := w.BlobPath(sha)
+	if err != nil {
+		return err
+	}
+	lp, err := w.LinkPath(dest, path)
+	if err != nil {
+		return err
+	}
+	bst, err := os.Stat(blob)
+	if err != nil {
+		return fmt.Errorf("blob %s missing from the store: %w", sha[:12], err)
+	}
+	if lst, err := os.Stat(lp); err == nil && os.SameFile(bst, lst) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
+		return err
+	}
+	tmp := lp + ".mvlink"
+	_ = os.Remove(tmp)
+	if err := os.Link(blob, tmp); err != nil {
+		return err
+	}
+	return os.Rename(tmp, lp)
+}
+
+// Unlink removes a library name if it is the given blob, and directories left empty.
+func (w *Worker) Unlink(dest, path, sha string) {
+	lp, err := w.LinkPath(dest, path)
+	if err != nil {
+		return
+	}
+	blob, err := w.BlobPath(sha)
+	if err != nil {
+		return
+	}
+	bst, err1 := os.Stat(blob)
+	lst, err2 := os.Stat(lp)
+	if err1 != nil || err2 != nil || !os.SameFile(bst, lst) {
+		return
+	}
+	_ = os.Remove(lp)
+	w.pruneDirs(filepath.Dir(lp))
+}
+
+func (w *Worker) pruneDirs(dir string) {
+	lib := w.LibraryDir()
+	for dir != lib && strings.HasPrefix(dir, lib+string(filepath.Separator)) {
+		if os.Remove(dir) != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// DropPartials removes .part files that no other unfinished download still wants.
+func (w *Worker) DropPartials(ctx context.Context, pickID int64, files []store.PickFile) {
+	for _, f := range files {
+		if f.Status == "done" {
+			continue
+		}
+		if f.SHA256 != "" {
+			if n, err := w.Store.PartialUsers(ctx, strings.ToLower(f.SHA256), pickID); err != nil || n > 0 {
+				continue
+			}
+		}
+		_ = os.Remove(w.PartPath(f))
+	}
 }
 
 type hashers struct {
@@ -280,7 +423,7 @@ type hashers struct {
 	both io.Writer
 }
 
-func newHashers(f store.File) *hashers {
+func newHashers(f store.PickFile) *hashers {
 	h := &hashers{sha: sha256.New()}
 	if f.GitOID != "" {
 		h.git = sha1.New()
@@ -292,7 +435,7 @@ func newHashers(f store.File) *hashers {
 	return h
 }
 
-func (h *hashers) check(f store.File) (string, bool) {
+func (h *hashers) check(f store.PickFile) (string, bool) {
 	got := hex.EncodeToString(h.sha.Sum(nil))
 	if f.SHA256 != "" {
 		return got, strings.EqualFold(got, f.SHA256)
@@ -303,28 +446,7 @@ func (h *hashers) check(f store.File) (string, bool) {
 	return got, false // no published hash: refuse rather than archive unverified
 }
 
-func verifyFile(p string, f store.File) (string, bool, error) {
-	fh, err := os.Open(p)
-	if err != nil {
-		return "", false, err
-	}
-	defer fh.Close()
-	st, err := fh.Stat()
-	if err != nil {
-		return "", false, err
-	}
-	if st.Size() != f.Size {
-		return "", false, nil
-	}
-	h := newHashers(f)
-	if _, err := io.Copy(h.both, fh); err != nil {
-		return "", false, err
-	}
-	got, ok := h.check(f)
-	return got, ok, nil
-}
-
-func (w *Worker) download(ctx context.Context, it *store.Item, f store.File, part string, prog, speed *atomic.Int64) (string, error) {
+func (w *Worker) download(ctx context.Context, source string, f store.PickFile, part string, prog, speed *atomic.Int64) (string, error) {
 	fh, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return "", err
@@ -359,7 +481,7 @@ func (w *Worker) download(ctx context.Context, it *store.Item, f store.File, par
 		if off > 0 {
 			req.Header.Set("Range", "bytes="+strconv.FormatInt(off, 10)+"-")
 		}
-		if it.Source == "civitai" {
+		if source == "civitai" {
 			w.Civitai.Auth(req)
 		} else {
 			w.HF.Auth(req)
@@ -399,7 +521,7 @@ func (w *Worker) download(ctx context.Context, it *store.Item, f store.File, par
 		go func() {
 			t := time.NewTicker(5 * time.Second)
 			defer t.Stop()
-			var prev int64 = prog.Load()
+			prev := prog.Load()
 			for {
 				select {
 				case <-done:
@@ -460,94 +582,76 @@ func (w *Worker) download(ctx context.Context, it *store.Item, f store.File, par
 	return got, nil
 }
 
-// Manifest is written next to the files so the archive explains itself without the database.
-type Manifest struct {
-	Source    string          `json:"source"`
-	RepoType  string          `json:"repo_type"`
-	Repo      string          `json:"repo"`
-	Ref       string          `json:"ref"`
-	Revision  string          `json:"revision"`
-	Title     string          `json:"title"`
-	Kind      string          `json:"kind"`
-	Meta      json.RawMessage `json:"meta,omitempty"`
-	UpdatedAt string          `json:"updated_at"`
-	Files     []ManifestFile  `json:"files"`
-}
-
-type ManifestFile struct {
-	Path           string `json:"path"`
-	Size           int64  `json:"size"`
-	SHA256         string `json:"sha256"`
-	UpstreamSHA256 string `json:"upstream_sha256,omitempty"`
-	UpstreamGitOID string `json:"upstream_git_oid,omitempty"`
-	URL            string `json:"url"`
-	Item           int64  `json:"item"`
-}
-
-func (w *Worker) writeManifest(ctx context.Context, id int64, dest string) error {
-	it, err := w.Store.Get(ctx, id)
+// Export rewrites catalog.json, the hash-to-model map that outlives the database.
+func (w *Worker) Export(ctx context.Context) {
+	w.exportMu.Lock()
+	defer w.exportMu.Unlock()
+	b, err := w.Store.Export(ctx)
 	if err != nil {
-		return err
+		w.Log.Error("catalog.json", "err", err)
+		return
 	}
-	p := filepath.Join(dest, "MANIFEST.json")
-	m := Manifest{}
-	if b, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(b, &m) // another pick of the same revision: merge
+	p := filepath.Join(w.Root, "catalog.json")
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err == nil {
+		err = os.Rename(tmp, p)
 	}
-	m.Source, m.RepoType, m.Repo, m.Ref, m.Revision = it.Source, it.RepoType, it.Repo, it.Ref, it.Revision
-	m.Title, m.Kind, m.Meta = it.Title, it.Kind, it.Meta
-	m.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	byPath := map[string]int{}
-	for i, f := range m.Files {
-		byPath[f.Path] = i
+	if err != nil {
+		w.Log.Error("catalog.json", "err", err)
 	}
-	for _, f := range it.Files {
-		mf := ManifestFile{Path: f.Path, Size: f.Size, SHA256: f.GotSHA256, UpstreamSHA256: strings.ToLower(f.SHA256),
-			UpstreamGitOID: f.GitOID, URL: f.URL, Item: it.ID}
-		if i, ok := byPath[f.Path]; ok {
-			m.Files[i] = mf
-		} else {
-			m.Files = append(m.Files, mf)
+}
+
+// Relink rebuilds library/ links for every finished file; library/ can be deleted and remade.
+func (w *Worker) Relink(ctx context.Context) (n int, err error) {
+	picks, err := w.Store.ListPicks(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range picks {
+		files, err := w.Store.PickFiles(ctx, p.ID)
+		if err != nil {
+			return n, err
+		}
+		for _, f := range files {
+			if f.Status != "done" || f.Blob == "" {
+				continue
+			}
+			if err := w.Link(p.Dest, f.Path, f.Blob); err != nil {
+				return n, fmt.Errorf("%s/%s: %w", p.Dest, f.Path, err)
+			}
+			n++
 		}
 	}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return n, nil
 }
 
-// checkUpdates looks at followed items. It only records what is newer; fetching it is the user's call.
+// checkUpdates looks at followed repos. It only records what is newer; fetching is the user's call.
 func (w *Worker) checkUpdates(ctx context.Context) {
-	items, err := w.Store.Followed(ctx, time.Now().Add(-checkEvery))
+	due, err := w.Store.DueFollows(ctx, time.Now().Add(-checkEvery))
 	if err != nil {
 		w.Log.Error("follow", "err", err)
 		return
 	}
-	for _, it := range items {
-		if latest, err := w.Latest(ctx, it); err != nil {
-			w.Log.Warn("update check", "item", it.ID, "err", err)
+	for _, d := range due {
+		if latest, err := w.Latest(ctx, d.Source, d.RepoType, d.Repo, d.Ref); err != nil {
+			w.Log.Warn("update check", "repo", d.Repo, "err", err)
 		} else {
-			_ = w.Store.SetLatest(ctx, it.ID, latest)
+			_ = w.Store.SetLatest(ctx, d.RepoID, latest)
 		}
 	}
 }
 
-// Latest is the revision the item's ref points at upstream now.
-func (w *Worker) Latest(ctx context.Context, it *store.Item) (string, error) {
-	switch it.Source {
+// Latest is the revision a ref points at upstream now.
+func (w *Worker) Latest(ctx context.Context, source, repoType, repo, ref string) (string, error) {
+	switch source {
 	case "hf":
-		info, err := w.HF.Revision(ctx, it.RepoType, it.Repo, it.Ref)
+		info, err := w.HF.Revision(ctx, repoType, repo, ref)
 		if err != nil {
 			return "", err
 		}
 		return info.SHA, nil
 	case "civitai":
-		id, err := strconv.ParseInt(it.Repo, 10, 64)
+		id, err := strconv.ParseInt(repo, 10, 64)
 		if err != nil {
 			return "", err
 		}
@@ -560,32 +664,22 @@ func (w *Worker) Latest(ctx context.Context, it *store.Item) (string, error) {
 		}
 		return strconv.FormatInt(m.Versions[0].ID, 10), nil
 	}
-	return "", fmt.Errorf("unknown source %q", it.Source)
+	return "", fmt.Errorf("unknown source %q", source)
 }
 
-// Verify re-reads every done file of an item and checks it against what was recorded.
+// Verify re-reads every stored file of a pick, checks it hashes to its name, and records it.
 func (w *Worker) Verify(ctx context.Context, id int64) (bad []string, err error) {
-	it, err := w.Store.Get(ctx, id)
+	files, err := w.Store.PickFiles(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	dest, err := w.destDir(it)
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range it.Files {
+	for _, f := range files {
 		if f.Status != "done" {
 			continue
 		}
-		rel, err := safepath.Rel(f.Path)
-		if err != nil {
-			return nil, err
-		}
-		p, err := safepath.Under(dest, rel)
-		if err != nil {
-			return nil, err
-		}
-		if _, ok, err := verifyFile(p, f); err != nil || !ok {
+		ok := w.CheckBlob(f.Blob)
+		_ = w.Store.AddCheck(ctx, f.Blob, ok)
+		if !ok {
 			bad = append(bad, f.Path)
 		}
 		if ctx.Err() != nil {
@@ -593,6 +687,33 @@ func (w *Worker) Verify(ctx context.Context, id int64) (bad []string, err error)
 		}
 	}
 	return bad, nil
+}
+
+// CheckBlob reports whether a stored blob still hashes to its name.
+func (w *Worker) CheckBlob(sha string) bool {
+	p, err := w.BlobPath(sha)
+	if err != nil {
+		return false
+	}
+	fh, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer fh.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, fh); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == sha
+}
+
+// SameDevice reports whether two paths are on one filesystem, which hardlinks need.
+func SameDevice(a, b string) bool {
+	var sa, sb syscall.Stat_t
+	if syscall.Stat(a, &sa) != nil || syscall.Stat(b, &sb) != nil {
+		return false
+	}
+	return sa.Dev == sb.Dev
 }
 
 func human(n int64) string {
@@ -606,67 +727,4 @@ func human(n int64) string {
 		e++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(d), "KMGTPE"[e])
-}
-
-// Running reports whether the item is being fetched right now.
-func (w *Worker) Running(id int64) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	_, ok := w.cancels[id]
-	return ok
-}
-
-// Stop cancels a running item and waits until the loop has let go of it.
-func (w *Worker) Stop(ctx context.Context, id int64) error {
-	if !w.Cancel(id) {
-		return nil
-	}
-	for w.Running(id) {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("item %d did not stop: %w", id, ctx.Err())
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	return nil
-}
-
-// DropPartials removes the .part files of picks that were taken out of an item.
-func (w *Worker) DropPartials(it *store.Item, paths []string) {
-	dest, err := w.itemDir(it)
-	if err != nil {
-		return
-	}
-	for _, p := range paths {
-		rel, err := safepath.Rel(p)
-		if err != nil {
-			continue
-		}
-		if part, err := safepath.Under(filepath.Join(dest, partialDir), rel+".part"); err == nil {
-			_ = os.Remove(part)
-		}
-	}
-}
-
-// Forget clears what a removed item left: its .partial tree, and its directory if that is then
-// empty. Finished files are never touched; the caller refuses items that have any.
-func (w *Worker) Forget(it *store.Item) error {
-	dest, err := w.itemDir(it)
-	if err != nil {
-		return err
-	}
-	if err := os.RemoveAll(filepath.Join(dest, partialDir)); err != nil {
-		return err
-	}
-	_ = os.Remove(dest) // only if empty
-	return nil
-}
-
-// itemDir is destDir without creating it.
-func (w *Worker) itemDir(it *store.Item) (string, error) {
-	rel, err := safepath.Rel(it.Dest)
-	if err != nil {
-		return "", err
-	}
-	return safepath.Under(w.Root, rel)
 }

@@ -1,16 +1,31 @@
 // What to download from a Hugging Face repo, in plain choices, with one recommended.
-// Mirrors the server's estimate (internal/fit): weights x 1.15 against the memory budget.
+// The memory verdicts mirror the server's (internal/fit): weights x 1.15 placed on each of the
+// user's machines.
 import { quant, variantKey } from './format.js';
 
 export const HEADROOM = 1.15;
+const OS_RESERVE = 8 * 2 ** 30;
+const MOE_DEFAULT = 0.15;
 
-export function fitOf(weightBytes, moe, budget) {
+// fitOn places weights on one machine: fits (all in VRAM), expert-offload (an MoE with its
+// experts in RAM, still quick), cpu-offload (spills, slow), wont-run.
+export function fitOn(weightBytes, moe, active, t) {
 	if (!weightBytes) return 'n/a';
 	const need = weightBytes * HEADROOM;
-	if (need <= budget) return 'fits';
-	if (moe && need <= 2 * budget) return 'offload';
-	return 'too-big';
+	if (need <= t.vram_bytes) return 'fits';
+	if (need > t.vram_bytes + t.ram_bytes - OS_RESERVE) return 'wont-run';
+	if (moe) {
+		const a = active > 0 && active < 1 ? active : MOE_DEFAULT;
+		if (need * a * 2 <= t.vram_bytes) return 'expert-offload';
+	}
+	return 'cpu-offload';
 }
+
+export const verdicts = (weightBytes, moe, active, targets) =>
+	targets.map((t) => ({ target: t.name, verdict: fitOn(weightBytes, moe, active, t) }));
+
+const quick = (v) => v === 'fits' || v === 'expert-offload';
+const runs = (v) => quick(v) || v === 'cpu-offload';
 
 // Bits per weight from a quant label: Q4_K_M 4, IQ3_XXS 3, UD-Q4_K_XL 4, BF16 16, MXFP4 4.
 export function bitsOf(label) {
@@ -38,7 +53,7 @@ const base = (p) => p.slice(p.lastIndexOf('/') + 1);
 
 // Helper files that ride along with a model but are not a size of it: vision projectors,
 // draft heads for speculative decoding, importance matrices, memory modules. Same rule as the
-// server's AuxLabel (internal/api/summary.go).
+// server's catalog.AuxKind (internal/catalog).
 const AUX_DIR = /(^|\/)(mtp|engram|eagle[^/]*)\//i;
 const AUX_NAME = /^(mtp[-_.]|eagle|dflash)|imatrix|mmproj/i;
 export function auxLabel(p) {
@@ -110,14 +125,22 @@ export function ggufVariants(files, params = 0) {
 // The usual pick first; Q4_K_M is the common balance of size and quality.
 const PREFER = [/^Q4_K_M$/, /^UD-Q4_K_XL$/, /^Q4_K_XL$/, /^MXFP4/, /^IQ4_XS$/, /^Q4_K_S$/, /^Q4_0$/, /^Q5_K_M$/, /^Q6_K$/, /^Q8_0$/];
 
-export function recommendVariant(variants, extra, moe, budget) {
-	const runs = (v) => fitOf(v.size + extra, moe, budget) !== 'too-big';
-	for (const re of PREFER) {
-		const v = variants.find((v) => re.test(v.label) && runs(v));
-		if (v) return v;
+// The usual quant that runs quickly on the first (biggest) machine; failing that, one that runs
+// at all somewhere; failing that, the smallest.
+export function recommendVariant(variants, extra, moe, active, targets) {
+	const on = (v, t) => fitOn(v.size + extra, moe, active, t);
+	const tiers = [
+		(v) => targets.length > 0 && quick(on(v, targets[0])),
+		(v) => targets.some((t) => runs(on(v, t)))
+	];
+	for (const ok of tiers) {
+		for (const re of PREFER) {
+			const v = variants.find((v) => re.test(v.label) && ok(v));
+			if (v) return v;
+		}
+		const fitting = variants.filter(ok);
+		if (fitting.length) return fitting[fitting.length - 1];
 	}
-	const fitting = variants.filter(runs);
-	if (fitting.length) return fitting[fitting.length - 1];
 	return variants[0] ?? null;
 }
 

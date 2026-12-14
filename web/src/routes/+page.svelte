@@ -160,12 +160,13 @@
 	<div class="card intro">
 		<p>
 			Search a source, open a repository or model, pick what to download, and press Download. Each
-			file is checked against the hash its source publishes, then stored as a plain file with a
-			<code>MANIFEST.json</code> next to it.
+			file is checked against the hash its source publishes, stored once under its hash however many
+			models share it, and given its normal name in the library.
 		</p>
 		<p class="muted">
-			"Fits budget" means the weights plus about 15% for context fit the memory budget. MoE models
-			that fit with experts in system RAM are marked separately.
+			Each size is judged on each of <a href="/settings">your machines</a>: <em>fits</em> (all in graphics
+			memory), <em>runs</em> (a mixture of experts with its experts in system RAM, still quick),
+			<em>slow</em> (spills to the CPU) or <em>won't run</em>.
 		</p>
 	</div>
 {/if}

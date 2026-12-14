@@ -1,6 +1,6 @@
 import { get } from './api.js';
 
-// Pool fill, budget and who is signed in; shared by every page.
+// Pool fill, the machines, and who is signed in; shared by every page.
 export const status = $state({ data: null, error: '' });
 
 export async function refreshStatus() {

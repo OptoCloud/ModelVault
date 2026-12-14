@@ -31,10 +31,27 @@ export function ago(iso) {
 }
 
 export const verdictLabel = {
-	fits: 'fits budget',
-	offload: 'fits budget with CPU spill (slower)',
-	'too-big': 'over budget',
+	fits: 'fits in VRAM',
+	'expert-offload': 'runs, experts in RAM',
+	'cpu-offload': 'runs slowly, spills to CPU',
+	'wont-run': "won't run",
 	'n/a': 'no weights'
+};
+
+export const verdictShort = {
+	fits: 'fits',
+	'expert-offload': 'runs',
+	'cpu-offload': 'slow',
+	'wont-run': "won't run",
+	'n/a': '–'
+};
+
+export const verdictHelp = {
+	fits: 'Everything in graphics memory: full speed',
+	'expert-offload': 'Mixture of experts: shared layers on the GPU, experts in system RAM; still quick',
+	'cpu-offload': 'Does not fit in graphics memory; the rest runs on the CPU, several times slower',
+	'wont-run': 'Needs more than graphics memory plus system RAM',
+	'n/a': 'No weight files picked'
 };
 
 // GGUF quant label from a file name: Qwen-Q4_K_M-00001-of-00002.gguf -> Q4_K_M
