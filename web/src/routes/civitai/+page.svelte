@@ -75,6 +75,7 @@
 	<p class="muted">Loading…</p>
 {:else}
 	<h1>{model.name}</h1>
+ {#if model.description}<details><summary>Description</summary><p>{model.description.replace(/<[^>]*>/g, ' ')}</p></details>{/if}
 	{#if status.data && !status.data.civitai_token}
 		<p class="muted">No Civitai API key is set, so files that need an account will refuse to download.</p>
 	{/if}

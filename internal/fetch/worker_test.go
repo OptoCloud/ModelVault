@@ -235,7 +235,7 @@ func TestBlobPathRefusesNonHashes(t *testing.T) {
 			t.Fatalf("%q accepted", bad)
 		}
 	}
-	if p, _ := w.BlobPath(strings.Repeat("AB", 32)); p != "/r/store/ab/"+strings.Repeat("ab", 32) {
+	if p, _ := w.BlobPath(strings.Repeat("AB", 32)); p != filepath.Join("/r", "store", "ab", strings.Repeat("ab", 32)) {
 		t.Fatalf("got %s", p)
 	}
 }
@@ -331,5 +331,102 @@ func TestSpaceReservations(t *testing.T) {
 	}
 	if err = w.reserve("b", u.Room/2); !errors.Is(err, errNoSpace) {
 		t.Fatal(err)
+	}
+}
+
+func TestPartialCatalogAndBackgroundScan(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	w, s := newWorker(t, root)
+	data := []byte("good")
+	sha := sum(data)
+	srv := server(t, map[string][]byte{"/good": data}, nil)
+	defer srv.Close()
+	p := pick(t, s, "a/b", strings.Repeat("b", 40), []store.RevFile{
+		{Path: "good", URL: srv.URL + "/good", Size: 4, SHA256: sha},
+		{Path: "missing", URL: srv.URL + "/missing", Size: 4, SHA256: sum([]byte("lost"))},
+	})
+	w.process(ctx, p)
+	raw, err := os.ReadFile(filepath.Join(root, "catalog.json"))
+	if err != nil || !strings.Contains(string(raw), sha) {
+		t.Fatal(string(raw), err)
+	}
+	if err = s.DeletePick(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	path, err := w.BlobPath(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, []byte("oops"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Configure(ctx, Policy{DownloadMiB: 2}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewWorker(&Worker{Root: root, Store: s})
+	if restarted.limiter.Limit() != 2<<20 {
+		t.Fatal("lost limit")
+	}
+	if !restarted.RequestScan() || restarted.RequestScan() {
+		t.Fatal("scan overlap")
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); restarted.scanLoop(scanCtx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for restarted.ScanState().Running && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := restarted.ScanState(); st.Bad != 1 || st.Done != 1 || st.Finished == "" {
+		t.Fatal(st)
+	}
+	blobs, err := s.Blobs(ctx)
+	if err != nil || len(blobs) != 1 || blobs[0].OK == nil || *blobs[0].OK {
+		t.Fatal(blobs, err)
+	}
+}
+
+func TestPauseRunningPick(t *testing.T) {
+	w, s := newWorker(t, t.TempDir())
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := pick(t, s, "a/b", strings.Repeat("a", 40), []store.RevFile{{Path: "file", Size: 10, SHA256: strings.Repeat("a", 64), URL: srv.URL + "/file"}})
+	done := make(chan struct{})
+	go func() { defer close(done); w.process(ctx, p) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := s.QueueAction(ctx, p.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Stop(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	got, err := s.GetPick(ctx, p.ID)
+	if err != nil || !got.Paused || got.Status != "queued" {
+		t.Fatal(got, err)
+	}
+	if next, err := s.NextQueued(ctx, "hf"); err != nil || next != nil {
+		t.Fatal(next, err)
+	}
+	if err = s.QueueAction(ctx, p.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := s.NextQueued(ctx, "hf"); err != nil || next == nil || next.ID != p.ID {
+		t.Fatal(next, err)
 	}
 }

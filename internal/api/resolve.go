@@ -1,10 +1,13 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,8 +72,11 @@ func (s *Server) resolveHF(ctx context.Context, repoType, repo, ref string) (*hf
 		return nil, err
 	}
 	owner, _, _ := strings.Cut(repo, "/")
+	var card struct{ Description, Summary string }
+	_ = json.Unmarshal(info.CardData, &card)
 	in := store.RevisionInput{
-		Source: "hf", ExtID: repo, Owner: owner, Title: repo, RepoType: repoType,
+		Description: cmp.Or(info.Description, card.Description, card.Summary),
+		Source:      "hf", ExtID: repo, Owner: owner, Title: repo, RepoType: repoType,
 		Gated: info.Private || info.Gated != nil && info.Gated != false, Tags: info.Tags, Ref: info.SHA,
 		Page: fmt.Sprintf("%s/%s%s", s.HF.Endpoint, map[string]string{"dataset": "datasets/"}[repoType], repo),
 	}
@@ -137,9 +143,9 @@ func (s *Server) hfRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	g := rv.in.Guess
 	writeJSON(w, 200, map[string]any{
-		"info": rv.info, "ref": ref, "files": out, "moe": g.MoE,
+		"description": rv.in.Description, "info": rv.info, "ref": ref, "files": out, "moe": g.MoE,
 		"active": activeShare(g.ParamsTotal, g.ParamsActive),
-		"guess": map[string]any{"model": g.ModelName, "family": g.Family, "relation": g.Relation,
+		"guess": map[string]any{"architecture": g.Architecture, "model": g.ModelName, "family": g.Family, "relation": g.Relation,
 			"params_total": g.ParamsTotal, "params_active": g.ParamsActive, "license": g.License},
 		"suggested_kind": suggestKind(repoType, rv.info.PipelineTag, rv.info.Tags),
 	})
@@ -171,7 +177,8 @@ func (s *Server) civitaiRevision(ctx context.Context, repo string, version int64
 		owner = m.Creator.Username
 	}
 	in = store.RevisionInput{
-		Source: "civitai", ExtID: strconv.FormatInt(m.ID, 10), Owner: owner, Title: m.Name, RepoType: "model",
+		Description: html.UnescapeString(regexp.MustCompile("<[^>]*>").ReplaceAllString(m.Description, " ")),
+		Source:      "civitai", ExtID: strconv.FormatInt(m.ID, 10), Owner: owner, Title: m.Name, RepoType: "model",
 		Tags: m.Tags, Ref: strconv.FormatInt(v.ID, 10), Label: v.Name,
 		Page:  fmt.Sprintf("%s/models/%d?modelVersionId=%d", s.Civitai.Endpoint, m.ID, v.ID),
 		Guess: catalog.Guess{ModelOrg: owner, ModelName: owner + "/" + m.Name, Family: v.BaseModel, Relation: "original"},

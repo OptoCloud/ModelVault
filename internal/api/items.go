@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -274,6 +275,7 @@ func pickedFiles(all []store.RevFile, paths []string) ([]store.RevFile, error) {
 // ---------------------------------------------------------------- list and detail
 
 type itemView struct {
+	Corrupt bool `json:"corrupt,omitempty"`
 	*store.Pick
 	InFlight int64      `json:"in_flight"`
 	Speed    int64      `json:"speed"`
@@ -306,7 +308,7 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 	}
 	var lineage []catalog.Lineage
 	seen := map[string]bool{}
-	queued := map[string][]int64{}
+	queued := map[string][]*store.Pick{}
 	for _, p := range picks {
 		files, err := s.Store.PickFiles(ctx, p.ID)
 		if err != nil {
@@ -327,14 +329,16 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 		if p.Status != "cancelled" {
 			lc.repos[strings.ToLower(p.Repo)] = true
 		}
-		if p.Status == "queued" {
-			queued[p.Source] = append(queued[p.Source], p.ID)
+		if p.Status == "queued" && !p.Paused {
+			queued[p.Source] = append(queued[p.Source], p)
 		}
 	}
-	for _, ids := range queued {
-		slices.Sort(ids)
-		for i, id := range ids {
-			lc.pos[id] = i + 1
+	for _, group := range queued {
+		slices.SortFunc(group, func(a, b *store.Pick) int {
+			return cmp.Or(cmp.Compare(b.Priority, a.Priority), cmp.Compare(a.Position, b.Position), cmp.Compare(a.ID, b.ID))
+		})
+		for i, pick := range group {
+			lc.pos[pick.ID] = i + 1
 		}
 	}
 	lc.groups = catalog.Groups(lineage)
@@ -342,7 +346,7 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 }
 
 func (s *Server) view(p *store.Pick, files []store.PickFile, lc listContext) itemView {
-	v := itemView{Pick: p, QueuePos: lc.pos[p.ID]}
+	v := itemView{Pick: p, QueuePos: lc.pos[p.ID], Corrupt: slices.ContainsFunc(files, func(f store.PickFile) bool { return f.Corrupt })}
 	if p.Status == "running" {
 		l := s.Worker.Live(p.ID)
 		v.InFlight, v.Speed, v.Phase = l.InFlight, l.Speed, l.Phase
@@ -440,6 +444,14 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var err error
 	switch action {
+	case "pause", "resume", "high", "normal", "low", "up", "down":
+		err = s.Store.QueueAction(ctx, p.ID, action)
+		if err == nil && action == "pause" {
+			err = s.Worker.Stop(ctx, p.ID)
+		}
+		if err == nil {
+			s.Worker.Wake()
+		}
 	case "cancel":
 		switch p.Status {
 		case "running":
@@ -601,6 +613,7 @@ func (s *Server) removeItem(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
+	s.Worker.Export(context.WithoutCancel(r.Context()))
 	s.Log.Info("removed", "item", p.ID, "repo", p.Repo, "by", user(r))
 	writeJSON(w, 200, map[string]any{"removed": p.ID})
 }

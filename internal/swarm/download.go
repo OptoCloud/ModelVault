@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/OptoCloud/ModelVault/internal/store"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -111,18 +113,50 @@ func resolve(ctx context.Context, p *store.Pick, f store.PickFile, keys []string
 }
 
 // Web seeds can redirect. Limit every hop to the pinned catalog path.
-type webSeed struct{ prefix, file string }
-
-func (w webSeed) RoundTrip(r *http.Request) (*http.Response, error) {
-	u := r.URL
-	root, path, ok := strings.Cut(strings.TrimPrefix(u.Path, w.prefix), "/")
-	if u.Scheme != "https" || u.Host != "openface.co" || !strings.HasPrefix(u.Path, w.prefix) || !ok || root == "" || root == "." || root == ".." || path != w.file || u.RawQuery != "" || u.User != nil {
-		return nil, errors.New("unexpected web seed request")
-	}
-	return http.DefaultTransport.RoundTrip(r)
+type webSeed struct {
+	prefix, file, resolve, cache string
+	limiter                      *rate.Limiter
+}
+type limitedBody struct {
+	io.ReadCloser
+	ctx     context.Context
+	limiter *rate.Limiter
 }
 
-func Download(ctx context.Context, plan string, p *store.Pick, f store.PickFile, keys []string, root, part string, progress func(int64)) error {
+func (b limitedBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf[:min(len(buf), b.limiter.Burst())])
+	if n > 0 {
+		if e := b.limiter.WaitN(b.ctx, n); e != nil {
+			return 0, e
+		}
+	}
+	return n, err
+}
+
+func (w webSeed) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !w.allowed(r.URL) {
+		return nil, errors.New("unexpected web seed request")
+	}
+	res, err := http.DefaultTransport.RoundTrip(r)
+	// The torrent client limits peer connections separately from web seeds.
+	if err == nil && w.limiter != nil {
+		res.Body = limitedBody{res.Body, r.Context(), w.limiter}
+	}
+	return res, err
+}
+func (w webSeed) allowed(u *url.URL) bool {
+	// OpenFace redirects small files to the pinned Hub revision.
+	if u.Scheme == "https" && u.Host == "huggingface.co" && u.User == nil && (u.Path == w.resolve && u.RawQuery == "" || u.Path == w.cache) {
+		return true
+	}
+	root, path, ok := strings.Cut(strings.TrimPrefix(u.Path, w.prefix), "/")
+	if u.Scheme != "https" || u.Host != "openface.co" || !strings.HasPrefix(u.Path, w.prefix) || !ok || root == "" || root == "." || root == ".." || path != w.file || u.RawQuery != "" || u.User != nil {
+		return false
+	}
+	return true
+}
+
+func Download(ctx context.Context, plan string, p *store.Pick, f store.PickFile, keys []string, root, part string, progress func(int64), limiter *rate.Limiter) error {
 	if p.Source != "hf" || len(f.SHA256) != 64 {
 		return errors.New("torrent requires a published Hub SHA-256")
 	}
@@ -144,10 +178,16 @@ func Download(ctx context.Context, plan string, p *store.Pick, f store.PickFile,
 	spec.Sources = nil
 	spec.Webseeds = nil
 	cfg := config()
+	cfg.DownloadRateLimiter = limiter
 	cfg.DisableWebseeds = true
 	if plan == "openface" {
 		prefix := "/ws/" + p.RepoType + "/" + p.Repo + "/" + p.Revision + "/"
-		cfg.WebTransport = webSeed{prefix, f.Path}
+		repo := p.Repo
+		if p.RepoType == "dataset" {
+			repo = "datasets/" + repo
+		}
+		pinned := "/" + p.Revision + "/" + f.Path
+		cfg.WebTransport = webSeed{limiter: limiter, prefix: prefix, file: f.Path, resolve: "/" + repo + "/resolve" + pinned, cache: "/api/resolve-cache/" + p.RepoType + "s/" + p.Repo + pinned}
 		cfg.DisableWebseeds = false
 		spec.Webseeds = []string{"https://openface.co" + prefix}
 	}
@@ -156,7 +196,7 @@ func Download(ctx context.Context, plan string, p *store.Pick, f store.PickFile,
 		return err
 	}
 	defer c.Close()
-	out, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
+	out, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}

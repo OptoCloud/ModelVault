@@ -32,5 +32,11 @@ func Verify(ctx context.Context, file, root, expected, source, witness string) e
 	if err = os.Rename(file, filepath.Join(dir, got)); err != nil {
 		return err
 	}
-	return fmt.Errorf("quarantined %s from %s (witness %s), expected %s", got, source, witness, expected)
+	return &Mismatch{got, expected, source, witness}
+}
+
+type Mismatch struct{ Actual, Expected, Transport, Witness string }
+
+func (m *Mismatch) Error() string {
+	return fmt.Sprintf("quarantined %s from %s (witness %s), expected %s", m.Actual, m.Transport, m.Witness, m.Expected)
 }

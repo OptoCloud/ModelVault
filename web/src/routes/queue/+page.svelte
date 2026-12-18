@@ -89,7 +89,20 @@
 		return () => clearInterval(t);
 	});
 
-	async function act(it, action) {
+	let selected = $state([]);
+ let busy = $state(false);
+ const targets = $derived(shown.filter(i => selected.includes(i.id)));
+ async function bulk(action) {
+  const picks = targets.filter(i => action === 'retry' ? ['failed','cancelled'].includes(i.status) : action === 'verify' ? i.done_files > 0 : true);
+  busy = true;
+  try {
+   for (const it of picks) await act(it, action, false);
+   selected = [];
+   await load();
+   await refreshStatus();
+  } finally { busy = false; }
+ }
+ async function act(it, action, reload = true) {
 		notes[it.id] = '…';
 		try {
 			const r = await post(`/api/items/${it.id}/${action}`);
@@ -98,6 +111,7 @@
 			} else {
 				notes[it.id] = '';
 			}
+			if (!reload) return;
 			if (action === 'remove' && open === it.id) open = null;
 			await load();
 			refreshStatus();
@@ -175,7 +189,7 @@
 						(a.group?.order ?? '').localeCompare(b.group?.order ?? '') ||
 						a.id - b.id
 				)
-			: filtered
+			: filter === 'active' ? [...filtered].sort((a,b) => a.source.localeCompare(b.source) || Number(a.paused) - Number(b.paused) || (a.queue_pos ?? 0) - (b.queue_pos ?? 0)) : filtered
 	);
 	const groupSize = $derived.by(() => {
 		const g = {};
@@ -318,7 +332,7 @@
 	</div>
 {/each}
 <div class="row title">
-	<h1>Queue &amp; library</h1>
+	<h1>Queue</h1>
 	{#if queue.count}
 		<span class="muted">
 			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed}{` · about ${duration(queue.eta)} at ${bytes(queue.speed)}/s`}{/if}
@@ -367,6 +381,18 @@
 </div>
 
 {#if error}<p class="err">{error}</p>{/if}
+{#if shown.length}
+ <div class="row bulk small">
+  <label><input type="checkbox" disabled={busy} checked={targets.length === shown.length} onchange={e => selected = e.currentTarget.checked ? shown.map(i => i.id) : []} /> Select visible</label>
+  {#if targets.length}
+   <span>{targets.length} selected</span>
+   <button disabled={busy || !targets.some(i => i.done_files)} onclick={() => bulk('verify')}>Verify downloaded</button>
+   <button disabled={busy || !targets.some(i => ['failed','cancelled'].includes(i.status))} onclick={() => bulk('retry')}>Retry stopped</button>
+   <button disabled={busy} onclick={() => bulk('archive')}>Archive only</button>
+   <button disabled={busy} onclick={() => bulk('unarchive')}>Check fit</button>
+  {/if}
+ </div>
+{/if}
 {#if tidyNote}<p class="muted">{tidyNote}</p>{/if}
 
 {#if showTidy}
@@ -442,7 +468,8 @@
 				{/if}
 				<tr id="item-{it.id}">
 					<td class:nested={grouped && nested(it)}>
-						{#if grouped}<span class="tier t{it.group?.tier ?? 1}">{TIER[it.group?.tier ?? 1]}</span>{/if}
+						<input type="checkbox" aria-label={`Select ${it.title}`} value={it.id} bind:group={selected} disabled={busy} />
+      {#if grouped}<span class="tier t{it.group?.tier ?? 1}">{TIER[it.group?.tier ?? 1]}</span>{/if}
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
 						<div class="pick">{it.summary}</div>
 						{#if it.parent}
@@ -465,9 +492,9 @@
 						</div>
 					</td>
 					<td>
-						<span class="status {it.status}">{it.status}</span>
-						{#if it.status === 'done'}<span class="verified" title="Every file matched the hash its source publishes">✓ verified</span>{/if}
-						{#if it.status === 'queued'}
+						<span class="status {it.status}">{it.status === 'queued' && it.paused ? 'paused' : it.status}</span>
+						{#if it.corrupt}<span class="err">Failed integrity check</span>{:else if it.status === 'done'}<span class="verified" title="Every file matched the hash its source publishes">✓ verified</span>{/if}
+						{#if it.status === 'queued' && !it.paused}
 							<div class="muted small">#{it.queue_pos} in {it.source === 'hf' ? 'Hugging Face' : 'Civitai'} queue{#if it.done_bytes > 0}{` · ${(progress(it) * 100).toFixed(1)}% already here`}{/if}</div>
 						{:else if it.status === 'running' || (it.status !== 'done' && it.done_bytes > 0)}
 							<div class="prog"><span style="width:{progress(it) * 100}%"></span></div>
@@ -485,7 +512,17 @@
 					<td class="actions"><div class="row">
 						{#if it.source === 'hf'}<a class="button" href={editHref(it)} title="Change which files of this revision are fetched">Edit files</a>{/if}
 						{#if active(it)}
-							<button onclick={() => act(it, 'cancel')}>Cancel</button>
+							<button onclick={() => act(it, it.paused ? 'resume' : 'pause')}>{it.paused ? 'Resume' : 'Pause'}</button>
+       <button onclick={() => act(it, 'cancel')}>Cancel</button>
+       {#if it.status === 'queued'}
+        <select aria-label="Priority" value={it.priority || 0} onchange={e => act(it, ['low','normal','high'][Number(e.currentTarget.value)+1])}>
+         <option value={1}>High</option><option value={0}>Normal</option><option value={-1}>Low</option>
+        </select>
+        {#if !it.paused}
+         <button title="Earlier within this priority" onclick={() => act(it,'up')}>↑</button>
+         <button title="Later within this priority" onclick={() => act(it,'down')}>↓</button>
+        {/if}
+       {/if}
 						{/if}
 						{#if it.status === 'failed' || it.status === 'cancelled'}
 							<button onclick={() => act(it, 'retry')}>Resume</button>
@@ -501,7 +538,9 @@
 				{#if open === it.id && detail}
 					<tr class="detail">
 						<td colspan="5">
-							<div class="small row">
+       {#if detail.description}<p>{detail.description}</p>{/if}
+       {#if detail.model?.architecture}<p>Architecture · {detail.model.architecture}</p>{/if}
+       <div class="small row">
 								<span title="Hardlinks with the upstream names; the bytes live once in store/, named by their SHA-256">Library: <code>library/{detail.dest}/</code></span>
 								{#if it.page}<a href={it.page} target="_blank" rel="noreferrer noopener">upstream page ↗</a>{/if}
 								<span class="spacer"></span>
@@ -550,8 +589,8 @@
 									{#each detail.files as f (f.path)}
 										<tr>
 											<td class="mono">{f.path}</td>
-											<td>{f.status === 'done' ? '✓ verified' : f.status}{#if f.transport} · {f.transport}{/if}
-											{#if status.data?.torrents && it.source === 'hf' && !it.gated && it.status === 'done' && f.sha256 && f.sha256 === f.blob}
+											<td>{f.corrupt ? 'Failed integrity check' : f.status === 'done' ? '✓ verified' : f.status}{#if f.transport} · {f.transport}{/if}
+											{#if !f.corrupt && status.data?.torrents && it.source === 'hf' && !it.gated && it.status === 'done' && f.sha256 && f.sha256 === f.blob}
 												<Share item={it} file={f} />
 											{/if}
 											{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
@@ -570,6 +609,7 @@
 {/if}
 
 <style>
+ .bulk {margin-block: .8rem;}
 	h1 { margin: 0; }
 	.title { margin-bottom: 16px; gap: 4px 16px; }
 	.downloads { margin-bottom: 1rem; border-top: 1px solid var(--line); }

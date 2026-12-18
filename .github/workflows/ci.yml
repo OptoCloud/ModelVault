@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.25.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Check and build the embedded UI
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm run build
+      - name: Install test clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql
+          python3 -m venv "$RUNNER_TEMP/hub"
+          "$RUNNER_TEMP/hub/bin/pip" install huggingface_hub==2.8.0
+          echo "MODELVAULT_TEST_HUB_PYTHON=$RUNNER_TEMP/hub/bin/python" >> "$GITHUB_ENV"
+      - name: Vet and test SQLite
+        run: |
+          go vet ./...
+          go test -race -timeout 180s ./...
+      - name: Test PostgreSQL
+        run: ./scripts/test-pg.sh -race -count=1 -timeout 180s
+      - name: Build Linux binary
+        run: |
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$version" -o modelvault .
+          ./modelvault version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modelvault-linux-amd64
+          path: modelvault

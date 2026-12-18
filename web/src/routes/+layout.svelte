@@ -9,8 +9,10 @@
 	const s = $derived(status.data);
 	const links = [
 		{ href: '/', label: 'Search' },
-		{ href: '/queue', label: 'Queue & library' },
-		{ href: '/settings', label: 'Machines' }
+		{ href: '/queue', label: 'Queue' },
+		{ href: '/archive', label: 'Library' },
+		{ href: '/quarantine', label: 'Quarantine' },
+		{ href: '/settings', label: 'Settings' }
 	];
 	const current = $derived(links.find(l => l.href !== '/' && page.url.pathname.startsWith(l.href)) ?? links[0]);
 
@@ -32,7 +34,7 @@
 		<nav aria-label="Main">
 			{#each links as link}
 				<a href={link.href} aria-current={current === link ? 'page' : undefined}>
-					<link.icon size={17} />{link.label}
+					{link.label}
 					{#if link.href === '/queue' && Object.keys(s?.running ?? {}).length}
 						<span title="Running downloads">({Object.keys(s.running).length})</span>
 					{/if}
@@ -85,7 +87,7 @@
 	.identity { margin-left: auto; }
 	@media (max-width: 960px) {
 		.shell { flex-wrap: wrap; gap: .4rem 1.3rem; padding-top: .65rem; }
-		nav { order: 3; width: 100%; }
+		nav { order: 3; width: 100%; gap: clamp(.65rem, 3vw, 1.45rem); overflow-x: auto; font-size: clamp(.8rem, 3.4vw, 1rem); }
 		nav a { height: 2.65rem; }
 	}
 	@media (max-width: 580px) {

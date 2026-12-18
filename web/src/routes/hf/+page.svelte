@@ -225,6 +225,7 @@
 
 <p class="muted"><a href="/">← search</a></p>
 <h1>{repo}</h1>
+{#if data?.description}<details><summary>Description</summary><p>{data.description}</p></details>{/if}
 
 {#if loading}
 	<p class="muted">Loading the file list…</p>
@@ -237,7 +238,8 @@
 		{#if data.moe}<span class="chip" title="Mixture of experts: only part of it works per word, so it can spill to the CPU">MoE</span>{/if}
 		{#if data.info.gated}<span class="chip" title="Accept the licence on Hugging Face with the account whose token ModelVault uses">gated</span>{/if}
 		{#if data.guess?.params_total}<span class="chip">{(data.guess.params_total / 1e9).toFixed(1)}B params{#if data.guess.params_active}, {(data.guess.params_active / 1e9).toFixed(1)}B active{/if}</span>{/if}
-		{#if data.guess?.license}<span class="chip">{data.guess.license}</span>{/if}
+		{#if data.guess?.architecture}<span class="chip">{data.guess.architecture}</span>{/if}
+  {#if data.guess?.license}<span class="chip">{data.guess.license}</span>{/if}
 	</div>
 	{#if data.guess?.model && type === 'model'}
 		<p class="muted lineage">

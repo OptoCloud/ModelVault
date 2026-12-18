@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,11 @@ func (w counted) Write(b []byte) (int, error) {
 	return n, e
 }
 func TestSelectiveWebseed(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(fmt.Sprint("resume=", resume), func(t *testing.T) { testWebseed(t, resume) })
+	}
+}
+func testWebseed(t *testing.T, resume bool) {
 	dir := t.TempDir()
 	data := bytes.Repeat([]byte("test"), 65537)
 	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
@@ -80,11 +86,20 @@ func TestSelectiveWebseed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	want := int64(len(data))
+	if resume {
+		prefix := bytes.Clone(data[:3*65536])
+		prefix[65536] ^= 1
+		if _, err = f.Write(prefix); err != nil {
+			t.Fatal(err)
+		}
+		want -= 2 * 65536
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	err = receive(ctx, c, spec, "c", int64(len(data)), f, func(int64) {})
 	got, _ := os.ReadFile(f.Name())
-	if err != nil || sent.Load() != int64(len(data)) || !bytes.Equal(got, data) {
+	if err != nil || sent.Load() != want || !bytes.Equal(got, data) {
 		t.Fatalf("picked %d sent %d stored %d: %v", len(data), sent.Load(), len(got), err)
 	}
 }
@@ -223,4 +238,22 @@ func TestCatalogBinding(t *testing.T) {
 	p.Revision = m.Revision
 	m.Attestations[0].SignatureHex = "invalid"
 	check(false)
+}
+
+func TestWebSeedRedirects(t *testing.T) {
+	w := webSeed{prefix: "/ws/model/org/repo/rev/", file: "dir/a", resolve: "/org/repo/resolve/rev/dir/a", cache: "/api/resolve-cache/models/org/repo/rev/dir/a"}
+	for raw, want := range map[string]bool{
+		"https://openface.co/ws/model/org/repo/rev/root/dir/a":                        true,
+		"https://huggingface.co/org/repo/resolve/rev/dir/a":                           true,
+		"https://huggingface.co/api/resolve-cache/models/org/repo/rev/dir/a?etag=abc": true,
+		"https://huggingface.co/org/repo/resolve/main/dir/a":                          false,
+		"https://huggingface.co/org/repo/resolve/rev/dir/b":                           false,
+		"https://example.org/org/repo/resolve/rev/dir/a":                              false,
+		"http://huggingface.co/org/repo/resolve/rev/dir/a":                            false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil || w.allowed(u) != want {
+			t.Fatal(raw, err)
+		}
+	}
 }

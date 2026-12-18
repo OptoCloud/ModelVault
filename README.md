@@ -15,47 +15,17 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
   extension, read-only. The same file in two repos is fetched and stored once.
 - **Normal names too.** `library/<kind>/hf/<owner>/<name>@<commit>/` holds hardlinks with the
   upstream names, for loaders, and a `SHA256SUMS` for `sha256sum -c` without the app; it takes no
-  extra space and ### Optional delivery and sharing
-
-**Mirror.** Set `HF_ENDPOINT=https://your-host/mirror` on a client authenticated by the same
-proxy as the UI. This read-only subset serves model and dataset metadata, recursive file lists
-and resolve URLs with HEAD and range support. Only completed local picks are visible. Pin the
-full commit for reproducibility. Here `main` means the newest completed pick by ID. A missing
-file returns 404 without fetching anything. The mirror shares the library’s access boundary,
-including gated files. Keep it behind the gate.
-
-**Downloading.** For a new public Hub pick, choose OpenFace, paste a magnet or select a
-`.torrent` up to 3 MB. Peers can see the server IP. The torrent must contain the exact paths
-and sizes. Shared v1 boundary pieces are refused. Git-only files use the Hub. The embedded
-client uses DHT and ignores trackers, external URLs and explicit peers in supplied descriptors.
-OpenFace additionally uses its pinned web seed. Configuring witness keys requires a matching
-signature. The Hub SHA-256 remains mandatory regardless of signatures. A mismatch goes to
-`quarantine/<actual SHA-256>` and the file error records the expected hash and witness.
-Review the error and use **Retry via Hub** to switch the remaining files to direct downloads.
-There is no override for a mismatched hash. Interrupted torrents restart the current file.
-The library JSON and catalog record the delivery method for new files.
-
-**Publishing.** Expand a completed public Hub pick and choose **Share** on a verified SHA-256
-file. Review the licence and TRACE coverage for the item and its base model. Coverage is
-user-supplied. Enter missing licences manually. Save a hybrid torrent locally or explicitly start
-a public seed. Saving metadata alone never starts seeding. No external catalog upload occurs.
-The server reads the blob in place, uses port 52731 TCP/UDP for seeds and allows five seeds.
-The aggregate upload cap is 20 MB/s except from 01:00 to 07:00 server time. Seeding ends at
-ratio 3, after 30 days, on manual stop or at shutdown. The queue shows active seeds.
-
-### Archive maintenance
-
-`modelvault relink` rebuilds it.
+  extra space and `modelvault relink` rebuilds it.
 - **Catalogued.** A relational catalog (SQLite, or PostgreSQL) records each file's model, family, relation to the
   original (quantized, finetune, ...), parameters, quantization and add-on kind (vision adapter,
   draft head, ...); wrong guesses can be corrected in the UI. `catalog.json` at the root mirrors
   it, so the archive explains itself without the app.
 - **Pinned.** Hugging Face picks are fetched at a resolved commit; Civitai picks per model version.
-- **Parallel queues.** Hugging Face and Civitai each run one pick at a time, oldest first.
+- **Parallel queues.** Hugging Face and Civitai each run one pick at a time, oldest first by default.
   They share disk reservations and reuse verified blobs across sources.
 - **Resumable.** Interrupted HTTP downloads continue from `.partial/<sha256>.part`; stalls are retried.
 - **Realistic to run.** Each pick is judged on each of your machines (graphics memory and system
-  RAM, set under Machines): fits, runs with mixture-of-experts experts in RAM, spills to the CPU,
+  RAM, set under Settings): fits, runs with mixture-of-experts experts in RAM, spills to the CPU,
   or won't run, with the margin shown when it is close. What runs nowhere needs an explicit
   "archive only"; full-precision originals that run quickly nowhere get it ticked by default.
 - **Tidy.** Items queued by older versions can be brought in line with today's pick rules after a
@@ -71,6 +41,52 @@ ratio 3, after 30 days, on manual stop or at shutdown. The queue shows active se
 - **Space guard.** Refuses downloads that would take the pool past a fill limit (default 70%).
 - **Follow.** Followed items are checked upstream every 6 h. A newer revision is offered, never
   fetched or deleted on its own.
+
+### Optional delivery and sharing
+
+**Mirror.** Set `HF_ENDPOINT=https://your-host/mirror` on a client authenticated by the same
+proxy as the UI. This read-only subset serves model and dataset metadata, recursive file lists
+and resolve URLs with HEAD and range support. Only completed local picks are visible. Pin the
+full commit for reproducibility. Here `main` means the newest completed pick by ID. A missing
+file returns 404 without fetching anything. The mirror shares the library’s access boundary,
+including gated files. Keep it behind the gate.
+
+**Downloading.** For a new public Hub pick, choose OpenFace, paste a magnet or select a
+`.torrent` up to 3 MB. Peers can see the server IP. The torrent must contain the exact paths
+and sizes. Shared v1 boundary pieces are refused. Git-only files use the Hub. The embedded
+client uses DHT and ignores trackers, external URLs and explicit peers in supplied descriptors.
+OpenFace additionally uses its pinned web seed. Configuring witness keys requires a matching
+signature. The Hub SHA-256 remains mandatory regardless of signatures. A mismatch goes to
+`quarantine/<actual SHA-256>` and the file error records the expected hash and witness.
+Open **Quarantine** and use **Retry via Hub** to switch the remaining files to direct downloads.
+There is no override for a mismatched hash. Interrupted torrents recheck the selected file and reuse valid pieces.
+The library JSON and catalog record the delivery method for new files.
+
+**Publishing.** Expand a completed public Hub pick and choose **Share** on a verified SHA-256
+file. Review the licence and TRACE coverage for the item and its base model. Coverage is
+user-supplied. Enter missing licences manually. Save a hybrid torrent locally or explicitly start
+a public seed. Saving metadata alone never starts seeding. No external catalog upload occurs.
+The server reads the blob in place, uses port 52731 TCP/UDP for seeds and allows five seeds.
+The aggregate upload cap is 20 MB/s except from 01:00 to 07:00 server time. Seeding ends at
+ratio 3, after 30 days, on manual stop or at shutdown. The queue shows active seeds.
+
+### Archive maintenance
+
+**Library** searches every verified origin by model, repository, filename, revision or hash.
+Expand a file for its source, description, architecture and licence when supplied.
+Storage totals count distinct hashes. Deduplication savings count repeated references across
+revision paths. Shared files count once per family. The `origins` section of `catalog.json`
+survives pick edits, removal and partial failures. Upgrades recover existing download records.
+A hash whose records were already removed may have no known origin.
+
+**Queue** lets you pause either source's running pick, set priorities and move queued picks
+within a priority. Filter to queued and running to see the order. Select rows for bulk
+verification, retry, or archive classification. Retry only affects failed and cancelled picks.
+
+**Settings** controls the shared MiB/s download limit and scheduled integrity scans.
+Both default to zero, meaning unlimited and manual, respectively. **Verify all** in Library
+checks each recorded blob once, including those without a library link. Review failed checks
+there. Scans never delete files or fetch replacements.
 
 ## Running
 
@@ -113,12 +129,21 @@ else are refused.
 Go 1.27.4 or newer, Node 22.17+ and pnpm:
 
 ```sh
-make test build VERSION=v0.1.0   # dist/modelvault-linux-amd64
+make test build VERSION=v0.8.0   # dist/modelvault-linux-amd64
 make test-pg                     # the same tests on a throwaway PostgreSQL (needs its server binaries)
 ```
 
 For UI work, run the binary with `MODELVAULT_INSECURE_NO_AUTH=1` and `cd web && pnpm vite dev`;
 the dev server proxies `/api` to `127.0.0.1:8080`.
+
+The default tests use synthetic local peers. To also check mirror compatibility, set
+`MODELVAULT_TEST_HUB_PYTHON` to a Python executable with `huggingface_hub` installed.
+Explicit live tests use `go test -count=1 ./internal/swarm` with one of these variables:
+
+- `MODELVAULT_TEST_OPENFACE=metadata` checks the pinned manifest and torrent.
+- `MODELVAULT_TEST_OPENFACE=LICENSE` downloads only the Qwen3-0.6B LICENSE to a temporary directory.
+- `MODELVAULT_TEST_PUBLIC_SEED=1` shares generated test bytes for 15 seconds and exposes
+  the machine's IP to public peers.
 
 ## License
 

@@ -191,3 +191,84 @@ func TestTorrentPlanAndDirectRetry(t *testing.T) {
 		t.Fatal(plan, err)
 	}
 }
+
+func TestQueuePolicyAndOrigins(t *testing.T) {
+	ctx := t.Context()
+	s := open(t)
+	add := func(name string) int64 {
+		r := rev(t, s, "a/"+name, strings.Repeat(name, 40), catalog.Guess{})
+		id, err := s.CreatePick(ctx, r, "llm", name, "test", false, []string{"m-Q4_K_M.gguf", "README.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a, b := add("a"), add("b")
+	next := func(id int64) {
+		t.Helper()
+		p, err := s.NextQueued(ctx, "hf")
+		if err != nil || p == nil || p.ID != id {
+			t.Fatalf("want %d, got %+v, %v", id, p, err)
+		}
+	}
+	change := func(id int64, action string) {
+		t.Helper()
+		if err := s.QueueAction(ctx, id, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next(a)
+	change(b, "up")
+	next(b)
+	change(a, "high")
+	next(a)
+	change(a, "pause")
+	next(b)
+	if ok, err := s.FromQueue(ctx, a, "running"); err != nil || ok {
+		t.Fatal("claimed paused item", err)
+	}
+	change(a, "resume")
+	next(a)
+	change(a, "low")
+	next(b)
+	if err := s.Delivered(ctx, a, "m-Q4_K_M.gguf", shaA, 10, "torrent"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReplacePickFiles(ctx, a, []string{"README.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeletePick(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.Export(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Catalog
+	if err = json.Unmarshal(raw, &c); err != nil || len(c.Origins) != 1 || c.Origins[0].SHA256 != shaA || c.Origins[0].Repo != "a/a" || c.Origins[0].Transport != "torrent" || len(c.Picks) != 0 {
+		t.Fatalf("%s: %v", raw, err)
+	}
+	p, err := s.GetPick(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Quarantine(ctx, p.RevisionID, Evidence{Path: "m-Q4_K_M.gguf", Actual: shaB, Expected: shaA, Witness: "key", Transport: "torrent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FileFailed(ctx, b, "m-Q4_K_M.gguf", "bad"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetStatus(ctx, b, "failed", "bad"); err != nil {
+		t.Fatal(err)
+	}
+	es, err := s.Evidence(ctx)
+	if err != nil || len(es) != 1 || es[0].Retry != b || es[0].Witness != "key" {
+		t.Fatal(es, err)
+	}
+	if err = s.Requeue(ctx, b, true); err != nil {
+		t.Fatal(err)
+	}
+	if es, err = s.Evidence(ctx); err != nil || es[0].Retry != 0 {
+		t.Fatal(es, err)
+	}
+}

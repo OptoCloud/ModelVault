@@ -9,6 +9,7 @@ import (
 // Catalog is catalog.json: the map from hash to model, enough to re-index store/ without the
 // database. Only finished files are in it.
 type Catalog struct {
+	Origins     []Origin       `json:"origins"`
 	GeneratedAt string         `json:"generated_at"`
 	Layout      string         `json:"layout"`
 	Picks       []CatalogEntry `json:"picks"`
@@ -59,6 +60,10 @@ func (s *Store) Export(ctx context.Context) ([]byte, error) {
 		if len(e.Files) > 0 {
 			c.Picks = append(c.Picks, e)
 		}
+	}
+	c.Origins, err = s.Origins(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return json.MarshalIndent(c, "", "  ")
 }

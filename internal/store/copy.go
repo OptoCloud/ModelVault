@@ -14,13 +14,13 @@ import (
 var tables = []string{
 	"setting", "org", "license", "family", "model", "source", "repo", "repo_model", "tag", "repo_tag",
 	"revision", "file_format", "revision_file", "quantization", "aux_kind", "component", "component_file",
-	"blob", "blob_check", "pick", "download", "torrent_plan", "delivery", "follow", "hardware_target",
+	"blob", "blob_check", "pick", "download", "torrent_plan", "delivery", "blob_origin", "queue_rule", "revision_notes", "quarantine", "follow", "hardware_target",
 }
 
 // Columns that are flags: 0/1 in SQLite, boolean in Postgres.
 var flags = map[string]bool{
 	"model.is_moe": true, "model.edited": true, "repo.gated": true, "component.is_copy": true,
-	"blob_check.ok": true, "pick.archive_only": true,
+	"blob_check.ok": true, "pick.archive_only": true, "queue_rule.paused": true,
 }
 
 // Tables whose id is an identity column in Postgres: its counter is moved past the copied ids.

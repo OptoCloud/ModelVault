@@ -27,8 +27,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"golang.org/x/time/rate"
 
 	"github.com/OptoCloud/ModelVault/internal/civitai"
 	"github.com/OptoCloud/ModelVault/internal/hf"
@@ -65,10 +66,19 @@ type Worker struct {
 	speed        map[int64]*atomic.Int64 // bytes/s, smoothed
 	phase        map[int64]*atomic.Value // what a running pick is doing: starting, checking, downloading
 	exportMu     sync.Mutex
+	limiter      *rate.Limiter
+	scanMu       sync.Mutex
+	scan         Scan
+	scanNow      chan struct{}
 }
 
 func (w *Worker) init() {
 	w.wake = map[string]chan struct{}{"hf": make(chan struct{}, 1), "civitai": make(chan struct{}, 1)}
+	w.scanNow = make(chan struct{}, 1)
+	w.limiter = rate.NewLimiter(rate.Inf, 256<<10)
+	if w.Store != nil {
+		w.loadPolicy()
+	}
 	w.parts = make(map[string]chan struct{})
 	w.reservations = make(map[string]int64)
 	w.cancels = map[int64]context.CancelFunc{}
@@ -212,6 +222,7 @@ func (w *Worker) Live(id int64) LiveState {
 
 func (w *Worker) Run(ctx context.Context) {
 	var lanes sync.WaitGroup
+	lanes.Go(func() { w.scanLoop(ctx) })
 	for source, wake := range w.wake {
 		lanes.Go(func() {
 			tick := time.NewTicker(time.Minute)
@@ -336,6 +347,7 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 	if !claimed {
 		return
 	}
+	defer w.Export(context.Background())
 	log.Info("start")
 
 	plan, err := w.Store.TorrentPlan(parent, p.ID)
@@ -362,8 +374,19 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 			f.Transport = "mirror"
 		}
 		sha, err := w.fetchFile(ctx, p, &f, prog, speed, phase, plan)
+		// Keep provenance even when creating the library link fails.
+		if err == nil {
+			err = w.Store.Delivered(context.WithoutCancel(parent), p.ID, f.Path, sha, f.Size, f.Transport)
+		}
+		if err == nil {
+			err = w.Link(p.Dest, f.Path, sha)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			_ = w.Store.FileFailed(context.WithoutCancel(parent), p.ID, f.Path, err.Error())
+		}
 		if ctx.Err() != nil {
-			if parent.Err() != nil { // shutting down: resume on next start
+			current, _ := w.Store.GetPick(context.Background(), p.ID)
+			if parent.Err() != nil || current != nil && current.Paused {
 				_ = w.Store.SetStatus(context.Background(), p.ID, "queued", "")
 			} else {
 				_ = w.Store.SetStatus(parent, p.ID, "cancelled", "partial files kept for resume")
@@ -371,22 +394,13 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 			log.Info("stopped")
 			return
 		}
-		if err == nil {
-			err = w.Link(p.Dest, f.Path, sha)
-		}
 		if err != nil {
 			failed++
 			log.Warn("file failed", "path", f.Path, "err", err)
-			_ = w.Store.FileFailed(parent, p.ID, f.Path, err.Error())
 			if errors.Is(err, errNoSpace) {
 				_ = w.Store.SetStatus(parent, p.ID, "failed", err.Error())
 				return
 			}
-			continue
-		}
-		if err = w.Store.Delivered(parent, p.ID, f.Path, sha, f.Size, f.Transport); err != nil {
-			_ = w.Store.SetStatus(parent, p.ID, "failed", err.Error())
-			return
 		}
 	}
 	if failed > 0 {
@@ -394,7 +408,7 @@ func (w *Worker) process(parent context.Context, p *store.Pick) {
 		return
 	}
 	_ = w.Store.SetStatus(parent, p.ID, "done", "")
-	w.Export(parent)
+
 	log.Info("done")
 }
 
@@ -414,6 +428,11 @@ func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, file *store.PickF
 	if f.SHA256 != "" {
 		if blob, err := w.BlobPath(f.SHA256); err == nil {
 			if _, err := os.Stat(blob); err == nil {
+				if bad, e := w.Store.FailedCheck(ctx, strings.ToLower(f.SHA256)); e != nil {
+					return "", e
+				} else if bad {
+					return "", errors.New("stored blob failed integrity check")
+				}
 				file.Transport = "store"
 				return strings.ToLower(f.SHA256), nil // fetched before, for this or another pick
 			}
@@ -426,18 +445,26 @@ func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, file *store.PickF
 		file.Transport = "torrent"
 		phase.Store("torrent")
 		tmp := part + ".torrent"
-		if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
+
 		if err := w.reserve(tmp, f.Size); err != nil {
 			return "", err
 		}
 		defer w.unreserve(tmp)
-		defer os.Remove(tmp)
-		if err := swarm.Download(ctx, plan, p, f, w.Witnesses, w.Root, tmp, prog.Store); err != nil {
+
+		if err := swarm.Download(ctx, plan, p, f, w.Witnesses, w.Root, tmp, prog.Store, w.limiter); err != nil {
+			var mismatch *swarm.Mismatch
+			if errors.As(err, &mismatch) {
+				if e := w.Store.Quarantine(context.WithoutCancel(ctx), p.RevisionID, store.Evidence{Actual: mismatch.Actual, Expected: mismatch.Expected, Path: f.Path, Transport: mismatch.Transport, Witness: mismatch.Witness}); e != nil {
+					return "", errors.Join(err, e)
+				}
+			}
 			return "", err
 		}
-		return f.SHA256, w.Put(tmp, f.SHA256)
+		if err := w.Put(tmp, f.SHA256); err != nil {
+			return "", err
+		}
+		_ = os.Remove(part)
+		return f.SHA256, nil
 	}
 	var lastErr error
 	for a := 0; a < attempts; a++ {
@@ -453,7 +480,12 @@ func (w *Worker) fetchFile(ctx context.Context, p *store.Pick, file *store.PickF
 		}
 		sha, err := w.download(ctx, p.Source, f, part, prog, speed, phase)
 		if err == nil {
-			return sha, w.Put(part, sha)
+			if err = w.Put(part, sha); err != nil {
+				return "", err
+			}
+			// A direct retry can supersede an interrupted torrent for this hash.
+			_ = os.Remove(part + ".torrent")
+			return sha, nil
 		}
 		lastErr = err
 		if ctx.Err() != nil {
@@ -560,6 +592,7 @@ func (w *Worker) DropPartials(ctx context.Context, pickID int64, files []store.P
 			}
 		}
 		_ = os.Remove(w.PartPath(f))
+		_ = os.Remove(w.PartPath(f) + ".torrent")
 	}
 }
 
@@ -612,7 +645,7 @@ func (w *Worker) download(ctx context.Context, source string, f store.PickFile, 
 	h := newHashers(f)
 	if off > 0 { // resume: the bytes already here count toward the hash; minutes for a big file
 		phase.Store("checking")
-		if _, err := io.Copy(io.MultiWriter(h.both, counter{prog}), io.NewSectionReader(fh, 0, off)); err != nil {
+		if _, err := io.Copy(io.MultiWriter(h.both, counter{prog}), scanReader{ctx, io.NewSectionReader(fh, 0, off)}); err != nil {
 			return "", err
 		}
 	}
@@ -687,13 +720,18 @@ func (w *Worker) download(ctx context.Context, source string, f store.PickFile, 
 			}
 		}()
 
-		buf := make([]byte, 4<<20)
+		buf := make([]byte, 256<<10)
 		mw := io.MultiWriter(fh, h.both)
 		for {
 			n, rerr := res.Body.Read(buf)
 			if n > 0 {
 				if off+int64(n) > f.Size {
 					return "", fmt.Errorf("%s: upstream sent more than the published %d bytes", f.Path, f.Size)
+				}
+				if w.limiter != nil {
+					if err := w.limiter.WaitN(ctx, n); err != nil {
+						return "", err
+					}
 				}
 				if _, err := mw.Write(buf[:n]); err != nil {
 					return "", err
@@ -777,7 +815,7 @@ func (w *Worker) WriteSums(ctx context.Context, id int64) {
 		return
 	}
 	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err == nil {
+	if err = os.WriteFile(tmp, []byte(b.String()), 0o644); err == nil {
 		err = os.Rename(tmp, target)
 	}
 	if err != nil {
@@ -809,7 +847,7 @@ func (w *Worker) Export(ctx context.Context) {
 	}
 	p := filepath.Join(w.Root, "catalog.json")
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err == nil {
+	if err = os.WriteFile(tmp, append(b, '\n'), 0o644); err == nil {
 		err = os.Rename(tmp, p)
 	}
 	if err != nil {
@@ -894,8 +932,10 @@ func (w *Worker) Verify(ctx context.Context, id int64) (bad []string, err error)
 		if f.Status != "done" {
 			continue
 		}
-		ok := w.CheckBlob(f.Blob)
-		_ = w.Store.AddCheck(ctx, f.Blob, ok)
+		ok := w.checkBlob(ctx, f.Blob)
+		if err := w.Store.AddCheck(ctx, f.Blob, ok); err != nil {
+			return bad, err
+		}
 		if !ok {
 			bad = append(bad, f.Path)
 		}
@@ -907,7 +947,8 @@ func (w *Worker) Verify(ctx context.Context, id int64) (bad []string, err error)
 }
 
 // CheckBlob reports whether a stored blob still hashes to its name.
-func (w *Worker) CheckBlob(sha string) bool {
+func (w *Worker) CheckBlob(sha string) bool { return w.checkBlob(context.Background(), sha) }
+func (w *Worker) checkBlob(ctx context.Context, sha string) bool {
 	p, err := w.BlobPath(sha)
 	if err != nil {
 		return false
@@ -918,19 +959,10 @@ func (w *Worker) CheckBlob(sha string) bool {
 	}
 	defer fh.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, fh); err != nil {
+	if _, err := io.Copy(h, scanReader{ctx, fh}); err != nil {
 		return false
 	}
 	return hex.EncodeToString(h.Sum(nil)) == sha
-}
-
-// SameDevice reports whether two paths are on one filesystem, which hardlinks need.
-func SameDevice(a, b string) bool {
-	var sa, sb syscall.Stat_t
-	if syscall.Stat(a, &sa) != nil || syscall.Stat(b, &sb) != nil {
-		return false
-	}
-	return sa.Dev == sb.Dev
 }
 
 func human(n int64) string {

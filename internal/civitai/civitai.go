@@ -20,15 +20,16 @@ type Client struct {
 }
 
 type Model struct {
-	ID       int64     `json:"id"`
-	Name     string    `json:"name"`
-	Type     string    `json:"type"`
-	NSFW     bool      `json:"nsfw"`
-	Tags     []string  `json:"tags,omitempty"`
-	Creator  *Creator  `json:"creator,omitempty"`
-	Stats    *Stats    `json:"stats,omitempty"`
-	Versions []Version `json:"modelVersions"`
-	Mode     string    `json:"mode,omitempty"` // "Archived" / "TakenDown": files gone
+	Description string    `json:"description,omitempty"`
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	NSFW        bool      `json:"nsfw"`
+	Tags        []string  `json:"tags,omitempty"`
+	Creator     *Creator  `json:"creator,omitempty"`
+	Stats       *Stats    `json:"stats,omitempty"`
+	Versions    []Version `json:"modelVersions"`
+	Mode        string    `json:"mode,omitempty"` // "Archived" / "TakenDown": files gone
 }
 
 type Creator struct {

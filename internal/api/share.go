@@ -77,7 +77,7 @@ func (s *Server) share(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, f := range p.Files {
-		if f.Path != q.Path || f.Status != "done" || f.SHA256 == "" || f.Blob != f.SHA256 {
+		if f.Corrupt || f.Path != q.Path || f.Status != "done" || f.SHA256 == "" || f.Blob != f.SHA256 {
 			continue
 		}
 		path, err := s.Worker.BlobPath(f.Blob)

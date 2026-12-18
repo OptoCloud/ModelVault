@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,6 +41,22 @@ func TestMirror(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if python := os.Getenv("MODELVAULT_TEST_HUB_PYTHON"); python != "" {
+		t.Run("huggingface_hub", func(t *testing.T) {
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+			cmd := exec.CommandContext(ctx, python, "-c", `import sys,pathlib
+from huggingface_hub import hf_hub_download,snapshot_download
+args=dict(repo_id="a/b",endpoint=sys.argv[1],cache_dir=sys.argv[2],token=False)
+assert pathlib.Path(hf_hub_download(filename="dir/f",**args)).read_bytes()==b"hello"
+args["cache_dir"]+="snapshot"
+assert (pathlib.Path(snapshot_download(**args))/"dir/f").read_bytes()==b"hello"`, srv.URL, filepath.Join(t.TempDir(), "cache"))
+			cmd.Env = append(os.Environ(), "HF_HUB_DISABLE_TELEMETRY=1", "HF_HOME="+t.TempDir())
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v", b, err)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		method, path string
 		code         int
@@ -62,5 +79,14 @@ func TestMirror(t *testing.T) {
 		if res.Code != tc.code || !strings.Contains(res.Body.String(), tc.body) || strings.Contains(res.Body.String(), "other") || tc.code < 400 && res.Header().Get("X-Repo-Commit") != commit {
 			t.Fatalf("%s: %d %s", tc.path, res.Code, res.Body)
 		}
+	}
+
+	if err = db.AddCheck(ctx, hash, false); err != nil {
+		t.Fatal(err)
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, httptest.NewRequest("GET", "/a/b/resolve/main/dir/f", nil))
+	if res.Code != 404 {
+		t.Fatal("served a known corrupt file")
 	}
 }

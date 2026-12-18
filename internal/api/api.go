@@ -65,6 +65,13 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/items", s.createItem)
 	api.HandleFunc("GET /api/items/{id}", s.getItem)
 	api.HandleFunc("POST /api/items/{id}/cancel", s.itemAction)
+	for _, action := range []string{"pause", "resume", "high", "normal", "low", "up", "down"} {
+		api.HandleFunc("POST /api/items/{id}/"+action, s.itemAction)
+	}
+	api.HandleFunc("GET /api/archive", s.archive)
+	api.HandleFunc("GET /api/quarantine", s.quarantine)
+	api.HandleFunc("POST /api/policy", s.policy)
+	api.HandleFunc("POST /api/scan", s.startScan)
 	api.HandleFunc("POST /api/items/{id}/retry", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/direct", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/verify", s.itemAction)
@@ -220,7 +227,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"user": user(r), "space": u, "torrents": s.Cfg.Torrents, "seeds": s.Seeds.List(), "block_trace": s.Cfg.BlockTrace, "running": running, "pending_bytes": pending, "targets": targets,
+		"mirror": s.Cfg.Mirror, "witness_count": len(s.Cfg.Witnesses), "scan": s.Worker.ScanState(), "user": user(r), "space": u, "torrents": s.Cfg.Torrents, "seeds": s.Seeds.List(), "block_trace": s.Cfg.BlockTrace, "running": running, "pending_bytes": pending, "targets": targets,
 		"kinds": Kinds, "hf_token": s.HF.Token != "", "civitai_token": s.Civitai.Token != "",
 		"labs": catalog.Labs, "quantizers": catalog.Quantizers, "version": s.Version,
 	})

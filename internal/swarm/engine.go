@@ -17,6 +17,7 @@ import (
 type selected struct {
 	file        *os.File
 	start, size int64
+	resume      int64
 	seed        bool
 	complete    sync.Map
 }
@@ -46,11 +47,13 @@ func (p piece) WriteAt(b []byte, off int64) (int, error) {
 	return p.owner.file.WriteAt(b, p.offset+off)
 }
 func (p piece) Completion() storage.Completion {
-	_, done := p.owner.complete.Load(p.offset)
-	return storage.Completion{Ok: true, Complete: p.valid() && (done || p.owner.seed)}
+	done, known := p.owner.complete.Load(p.offset)
+	// Unknown forces a hash check, including sparse holes in interrupted files.
+	check := p.valid() && p.offset+p.length <= p.owner.resume && !known && !p.owner.seed
+	return storage.Completion{Ok: !check, Complete: p.valid() && (done == true || p.owner.seed)}
 }
 func (p piece) MarkComplete() error    { p.owner.complete.Store(p.offset, true); return nil }
-func (p piece) MarkNotComplete() error { p.owner.complete.Delete(p.offset); return nil }
+func (p piece) MarkNotComplete() error { p.owner.complete.Store(p.offset, false); return nil }
 
 func config() *torrent.ClientConfig {
 	c := torrent.NewDefaultClientConfig()
@@ -66,7 +69,19 @@ func config() *torrent.ClientConfig {
 func receive(ctx context.Context, c *torrent.Client, spec *torrent.TorrentSpec, path string, size int64, out *os.File, progress func(int64)) error {
 	spec.DeferStorageOpen = true
 	spec.DisallowDataUpload = true
-	spec.DisableInitialPieceCheck = true
+	if size <= 0 {
+		return errors.New("empty torrent selection")
+	}
+	stat, err := out.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Size() > size {
+		if err = out.Truncate(size); err != nil {
+			return err
+		}
+	}
+	spec.DisableInitialPieceCheck = stat.Size() == 0
 	t, fresh, err := c.AddTorrentSpec(spec)
 	if err != nil {
 		return err
@@ -101,7 +116,7 @@ func receive(ctx context.Context, c *torrent.Client, spec *torrent.TorrentSpec, 
 	if pick.Offset()%info.PieceLength != 0 || (!info.HasV2() && size%info.PieceLength != 0 && pick.Offset()+size != info.TotalLength()) {
 		return errors.New("torrent shares boundary pieces with unselected files")
 	}
-	if err = t.OpenStorage(ctx, &selected{file: out, start: pick.Offset(), size: size}); err != nil {
+	if err = t.OpenStorage(ctx, &selected{file: out, start: pick.Offset(), size: size, resume: min(stat.Size(), size)}); err != nil {
 		return err
 	}
 	pick.Download()

@@ -2,7 +2,6 @@ package fetch
 
 import (
 	"fmt"
-	"syscall"
 )
 
 // Space is the pool the archive sits on, as statfs sees it from inside the container. On ZFS a
@@ -24,14 +23,14 @@ type Usage struct {
 }
 
 func (s Space) Usage() (Usage, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(s.Root, &st); err != nil {
+	avail, capacity, err := diskSpace(s.Root)
+	if err != nil {
 		return Usage{}, fmt.Errorf("statfs %s: %w", s.Root, err)
 	}
-	avail := int64(st.Bavail) * int64(st.Bsize)
+
 	total := s.PoolBytes
 	if total <= 0 {
-		total = int64(st.Blocks) * int64(st.Bsize)
+		total = capacity
 	}
 	u := Usage{Total: total, Avail: avail, MaxFill: s.MaxFill}
 	if total > 0 {

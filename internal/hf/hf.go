@@ -70,6 +70,7 @@ func (c *Client) Search(ctx context.Context, repoType, q string, limit int) ([]S
 
 // Info is the pinned state of one repo at one revision.
 type Info struct {
+	Description string          `json:"description,omitempty"`
 	ID          string          `json:"id"`
 	SHA         string          `json:"sha"`
 	PipelineTag string          `json:"pipeline_tag,omitempty"`

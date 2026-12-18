@@ -1,7 +1,7 @@
 <script>
 	import { onMount } from 'svelte';
 	import { get, post } from '#lib/api.js';
-	import { refreshStatus } from '#lib/status.svelte.js';
+	import { status, refreshStatus } from '#lib/status.svelte.js';
 
 	const GiB = 2 ** 30;
 	let rows = $state([]);
@@ -16,7 +16,25 @@
 			error = e.message;
 		}
 	}
-	onMount(load);
+	const server = $derived(status.data);
+ let bandwidth = $state(0);
+ let days = $state(0);
+ let policyNote = $state('');
+ onMount(() => {
+  load();
+  refreshStatus().then(() => {
+   bandwidth = server?.scan?.download_mib ?? 0;
+   days = server?.scan?.scan_days ?? 0;
+  });
+ });
+ async function savePolicy(e) {
+  e.preventDefault();
+  try {
+   await post('/api/policy', {download_mib: bandwidth, scan_days: days});
+   await refreshStatus();
+   policyNote = 'Saved.';
+  } catch(e) { policyNote = e.message; }
+ }
 
 	async function save(r) {
 		saved = '';
@@ -47,7 +65,24 @@
 	}
 </script>
 
-<h1>Machines</h1>
+<h1>Settings</h1>
+{#if server}
+ <p>ModelVault <strong>{server.version}</strong> · Mirror {server.mirror ? 'enabled at /mirror' : 'disabled'} · Torrents {server.torrents ? 'enabled' : 'disabled'}</p>
+ {#if server.torrents}
+  <p class="muted">{server.witness_count} trusted witnesses · TRACE blocking {server.block_trace ? 'on' : 'off'} · {server.seeds?.length ?? 0} of 5 seeds · TCP/UDP 52731</p>
+  <p class="muted">Uploads share 20 MB/s, unlimited from 01:00 to 07:00 server time.</p>
+ {/if}
+{/if}
+<section>
+ <h2>Downloads and integrity</h2>
+ <form class="row" onsubmit={savePolicy}>
+  <label>Download limit (MiB/s) <input type="number" required min="0" max="10000" bind:value={bandwidth} /></label>
+  <label>Scan every (days) <input type="number" required min="0" max="365" bind:value={days} /></label>
+  <button disabled={!server?.scan}>Save</button><span role="status">{policyNote}</span>
+ </form>
+ <p class="muted small">Zero means unlimited downloads or manual scans. The limit is shared across downloads. <a href="/archive">View integrity results</a></p>
+</section>
+<h2>Machines</h2>
 <p class="muted">The GPU with the most memory determines the recommended size.</p>
 
 {#if error}<p class="err">{error}</p>{/if}
@@ -73,6 +108,8 @@
 <p class="row add"><button onclick={add}>Add a machine</button> {#if saved}<span class="muted">{saved}</span>{/if}</p>
 
 <style>
+ section { margin-block: 1.6rem; padding-block: 1.35rem; border-block: 1px solid var(--line); }
+ form label { display: flex; align-items: center; gap: .6rem; }
 	.add { margin: 16px 0; }
 	label span { display: none; }
 	input { font-size: 1rem; width: 100%; }

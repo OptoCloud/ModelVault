@@ -43,7 +43,7 @@ func (s *Server) mirror() http.Handler {
 				target := r.PathValue("file")
 				siblings := []map[string]any{}
 				for _, f := range files {
-					if f.Status != "done" || f.Blob == "" {
+					if f.Corrupt || f.Status != "done" || f.Blob == "" {
 						continue
 					}
 					if target != "" && target == f.Path {
@@ -53,7 +53,7 @@ func (s *Server) mirror() http.Handler {
 					if r.PathValue("tree") != "" {
 						entry := map[string]any{"type": "file", "path": f.Path, "size": f.Size, "oid": f.GitOID}
 						if f.SHA256 != "" {
-							entry["lfs"] = map[string]any{"oid": f.SHA256, "size": f.Size}
+							entry["lfs"] = map[string]any{"oid": f.SHA256, "size": f.Size, "pointerSize": 0}
 						}
 						siblings = append(siblings, entry)
 						continue
