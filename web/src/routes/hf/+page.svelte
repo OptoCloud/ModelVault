@@ -224,7 +224,7 @@
 </script>
 
 <p class="muted"><a href="/">← search</a></p>
-<h1 class="mono">{repo}</h1>
+<h1>{repo}</h1>
 
 {#if loading}
 	<p class="muted">Loading the file list…</p>
@@ -239,7 +239,7 @@
 		{#if data.guess?.params_total}<span class="chip">{(data.guess.params_total / 1e9).toFixed(1)}B params{#if data.guess.params_active}, {(data.guess.params_active / 1e9).toFixed(1)}B active{/if}</span>{/if}
 		{#if data.guess?.license}<span class="chip">{data.guess.license}</span>{/if}
 	</div>
-	{#if data.guess && type === 'model'}
+	{#if data.guess?.model && type === 'model'}
 		<p class="muted lineage">
 			{#if data.guess.relation === 'original' || data.guess.model === repo}
 				{data.guess.family} family, the original model.
@@ -410,14 +410,9 @@
 {/if}
 
 <style>
-	h1 {
-		margin: 0.2rem 0 0.8rem;
-		font-size: 1.3rem;
-		word-break: break-all;
-	}
 	h2 {
-		font-size: 1rem;
-		margin: 1.2rem 0 0.5rem;
+		font-size: 1.15rem;
+		margin: 1.6rem 0 .8rem;
 	}
 	.meta {
 		margin-bottom: 0.8rem;
@@ -428,14 +423,14 @@
 	.options {
 		display: flex;
 		flex-direction: column;
-		gap: 0.35rem;
+		gap: .6rem;
 	}
 	.option {
 		display: grid;
-		grid-template-columns: 1.4rem 1fr auto auto;
+		grid-template-columns: 16px minmax(0, 1fr) auto minmax(240px, 30%);
 		align-items: center;
 		gap: 0.6rem;
-		padding: 0.5rem 0.7rem;
+		padding: .9rem 1rem;
 		border: 1px solid var(--line);
 		border-radius: 6px;
 		cursor: pointer;
@@ -460,7 +455,7 @@
 		justify-content: flex-end;
 	}
 	.lineage {
-		margin: -0.4rem 0 0.8rem;
+		margin: 0 0 16px;
 	}
 	h3 {
 		font-size: 0.95rem;
@@ -493,12 +488,12 @@
 	.adv {
 		margin: 0.6rem 0;
 	}
-	@media (max-width: 640px) {
+	@media (max-width: 820px) {
 		.option {
-			grid-template-columns: 1.4rem 1fr auto;
+			grid-template-columns: 16px minmax(0,1fr) auto;
 		}
 		.option .runs {
-			grid-column: 2 / -1;
+			grid-column: 2 / -1; justify-content: flex-start;
 		}
 	}
 	.tools {
@@ -519,13 +514,24 @@
 	td.mono {
 		word-break: break-all;
 	}
-	.bar {
-		position: sticky;
-		bottom: 0.5rem;
-		margin-top: 0.8rem;
-		box-shadow: 0 2px 12px rgb(0 0 0 / 0.15);
+	.bar { margin-top: 16px; }
+	@media (max-width: 680px) {
+		.bar .spacer { display: none; }
+		.bar .primary { width: 100%; }
 	}
 	.spacer {
 		flex: 1;
+	}
+	@media (max-width: 680px) {
+		.option { padding: 10px; gap: 8px; }
+		.tools input { flex-basis: 100%; }
+		.files table, .files tbody { display: block; }
+		.files tr { display: grid; grid-template-columns: 16px minmax(0,1fr) auto; gap: 6px 8px; border-bottom: 1px solid var(--line); padding: 10px; }
+		.files td { padding: 0; border: none; }
+		.files td:nth-child(2) { grid-column: 2 / -1; }
+		.files td:nth-child(3) { grid-column: 2; }
+		.files td:last-child { grid-column: 2 / -1; }
+		tr.picked { background: var(--tint); }
+		tr.picked td { background: transparent; }
 	}
 </style>

@@ -47,42 +47,48 @@
 	}
 </script>
 
-<h1>Your machines</h1>
-<p class="muted">
-	Every pick is judged against each machine: whether it fits in graphics memory, runs with a mixture
-	of experts' experts in system RAM, spills to the CPU, or does not run at all. The first machine
-	(most graphics memory) decides which size is recommended.
-</p>
+<h1>Machines</h1>
+<p class="muted">The GPU with the most memory determines the recommended size.</p>
 
 {#if error}<p class="err">{error}</p>{/if}
 
-<table>
+<div class="scroll"><table>
 	<thead>
-		<tr><th>Name</th><th class="num">Graphics memory (GiB)</th><th class="num">System RAM (GiB)</th><th></th></tr>
+		<tr><th>Name</th><th class="num">VRAM (GiB)</th><th class="num">System RAM (GiB)</th><th></th></tr>
 	</thead>
 	<tbody>
 		{#each rows as r, i (r.id ?? `new${i}`)}
 			<tr>
-				<td><input type="text" bind:value={r.name} placeholder="RTX 4090" aria-label="Name" /></td>
-				<td class="num"><input type="number" min="0" step="1" bind:value={r.vram} aria-label="Graphics memory in GiB" /></td>
-				<td class="num"><input type="number" min="1" step="1" bind:value={r.ram} aria-label="System RAM in GiB" /></td>
-				<td>
-					<button onclick={() => save(r)} disabled={!r.name.trim() || !(r.ram > 0)}>Save</button>
+				<td><label><span>Machine name</span><input type="text" bind:value={r.name} placeholder="RTX 4090" aria-label="Name" /></label></td>
+				<td class="num"><label><span>VRAM (GiB)</span><input type="number" min="0" step="1" bind:value={r.vram} aria-label="Graphics memory in GiB" /></label></td>
+				<td class="num"><label><span>System RAM (GiB)</span><input type="number" min="1" step="1" bind:value={r.ram} aria-label="System RAM in GiB" /></label></td>
+				<td><div class="row">
+					<button class="primary" onclick={() => save(r)} disabled={!r.name.trim() || !(r.ram > 0)}>Save</button>
 					<button onclick={() => remove(r)}>Remove</button>
-				</td>
+				</div></td>
 			</tr>
 		{/each}
 	</tbody>
-</table>
-<p class="row"><button onclick={add}>Add a machine</button> {#if saved}<span class="muted">{saved}</span>{/if}</p>
+</table></div>
+<p class="row add"><button onclick={add}>Add a machine</button> {#if saved}<span class="muted">{saved}</span>{/if}</p>
 
 <style>
-	h1 {
-		font-size: 1.3rem;
-		margin: 0.2rem 0 0.6rem;
-	}
-	input[type='number'] {
-		width: 6rem;
-		text-align: right;
+	.add { margin: 16px 0; }
+	label span { display: none; }
+	input { font-size: 1rem; width: 100%; }
+	td:first-child { width: 35%; }
+	td:last-child { width: 180px; }
+	td .row { justify-content: flex-end; flex-wrap: nowrap; gap: 8px; }
+	input[type='number'] { width: 96px; text-align: right; }
+	@media (max-width: 760px) {
+		table, tbody { display: block; }
+		thead { display: none; }
+		tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding-block: 16px; border-top: 1px solid var(--line); }
+		td { padding: 0; border: none; }
+		td:first-child, td:last-child { width: auto; grid-column: 1 / -1; }
+		label span { display: block; }
+		label { display: grid; gap: 4px; font-size: .9rem; text-align: left; color: var(--muted); }
+		input[type='number'], input { min-width: 0; width: 100%; text-align: left; color: var(--fg); }
+		td .row { justify-content: flex-start; }
 	}
 </style>

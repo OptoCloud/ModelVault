@@ -99,7 +99,7 @@
 
 	{#if version}
 		<h2>Files in {version.name}</h2>
-		<table>
+		<div class="scroll"><table>
 			<tbody>
 				{#each version.files as f (f.id)}
 					<tr>
@@ -118,10 +118,10 @@
 					</tr>
 				{/each}
 			</tbody>
-		</table>
+		</table></div>
 
 		<div class="card bar row">
-			<strong>{picked.size} files · {bytes(pickedSize)}</strong>
+			<strong>{picked.size} {picked.size === 1 ? 'file' : 'files'} · {bytes(pickedSize)}</strong>
 			{#if pickedSize > room}<span class="err">more than the {bytes(room)} of room left</span>{/if}
 			<span class="spacer"></span>
 			<label>kind
@@ -139,13 +139,9 @@
 {/if}
 
 <style>
-	h1 {
-		font-size: 1.3rem;
-		margin: 0.2rem 0 0.8rem;
-	}
 	h2 {
-		font-size: 1rem;
-		margin: 1.2rem 0 0.5rem;
+		font-size: 1.15rem;
+		margin: 1.6rem 0 .8rem;
 	}
 	.versions {
 		display: flex;
@@ -153,16 +149,26 @@
 		gap: 0.4rem;
 	}
 	.versions button.on {
+		background: var(--tint);
+		color: var(--accent);
 		border-color: var(--accent);
 		font-weight: 600;
 	}
-	.bar {
-		position: sticky;
-		bottom: 0.5rem;
-		margin-top: 0.8rem;
-		box-shadow: 0 2px 12px rgb(0 0 0 / 0.15);
+	.bar { margin-top: 16px; }
+	@media (max-width: 680px) {
+		.bar .spacer { display: none; }
+		.bar .primary { width: 100%; }
 	}
 	.spacer {
 		flex: 1;
+	}
+	@media (max-width: 760px) {
+		table, tbody { display: block; }
+		tr { display: grid; grid-template-columns: 18px minmax(0,1fr) auto; gap: 6px 8px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
+		td { padding: 0; border: 0; }
+		td:nth-child(2) { grid-column: 2 / -1; }
+		td:nth-child(3) { grid-column: 2 / -1; }
+		td.num { grid-column: 2; text-align: left; }
+		.bar { justify-content: space-between; }
 	}
 </style>

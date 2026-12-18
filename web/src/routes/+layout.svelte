@@ -6,124 +6,91 @@
 	import { bytes, pct } from '#lib/format.js';
 
 	let { children } = $props();
+	const s = $derived(status.data);
+	const links = [
+		{ href: '/', label: 'Search' },
+		{ href: '/queue', label: 'Queue & library' },
+		{ href: '/settings', label: 'Machines' }
+	];
+	const current = $derived(links.find(l => l.href !== '/' && page.url.pathname.startsWith(l.href)) ?? links[0]);
 
 	onMount(() => {
 		refreshStatus();
 		const t = setInterval(refreshStatus, 15000);
 		return () => clearInterval(t);
 	});
-
-	const s = $derived(status.data);
 </script>
 
+<svelte:head>
+	<title>{page.url.pathname === '/hf' ? 'Hugging Face' : page.url.pathname === '/civitai' ? 'Civitai' : current.label} · ModelVault</title>
+</svelte:head>
+
+<div class="app">
 <header>
-	<a class="brand" href="/">ModelVault</a>
-	<nav>
-		<a href="/" class:active={page.url.pathname === '/'}>Search</a>
-		<a href="/queue" class:active={page.url.pathname.startsWith('/queue')}>Queue &amp; library</a>
-		<a href="/settings" class:active={page.url.pathname.startsWith('/settings')}>Machines</a>
-	</nav>
-	{#if s}
-		<div class="meters">
-			<a class="machines" href="/settings" title="The machines picks are judged against">
-				{(s.targets ?? []).map((t) => t.name).join(', ') || 'no machines set'}
-			</a>
-			<span
-				class="pool"
-				class:warn={s.space.fill > s.space.max_fill - 0.05}
-				title="Pool fill now; downloads stop before {pct(s.space.max_fill)}"
-			>
-				pool {pct(s.space.fill)} · room after queue {bytes(Math.max(s.space.room - s.pending_bytes, 0))}
-				<span class="bar"><span style="width:{Math.min(s.space.fill / s.space.max_fill, 1) * 100}%"></span></span>
-			</span>
-			{#if !s.hf_token}<span class="warn" title="Gated repos will fail">no HF token</span>{/if}
-			<span class="user">{s.user}</span>
-		</div>
-	{:else if status.error}
-		<div class="meters warn">{status.error}</div>
-	{/if}
+	<div class="shell">
+		<a class="brand" href="/"><img src="/vault.svg" alt="" width="25" height="25" />ModelVault</a>
+		<nav aria-label="Main">
+			{#each links as link}
+				<a href={link.href} aria-current={current === link ? 'page' : undefined}>
+					<link.icon size={17} />{link.label}
+					{#if link.href === '/queue' && Object.keys(s?.running ?? {}).length}
+						<span title="Running downloads">({Object.keys(s.running).length})</span>
+					{/if}
+				</a>
+			{/each}
+		</nav>
+		{#if s}
+			<div class="storage" title="{bytes(s.pending_bytes)} pending">
+				<span>Pool {pct(s.space.fill)} / {pct(s.space.max_fill)}</span>
+				<meter min="0" max="1" value={s.space.fill} high={s.space.max_fill} aria-label="Pool usage"></meter>
+				<span>{bytes(Math.max(s.space.room - s.pending_bytes, 0))} available after queue</span>
+			</div>
+		{/if}
+	</div>
 </header>
 
-{#if status.updated}
-	<div class="updated">
-		ModelVault was updated to {s?.version}. <button onclick={() => location.reload()}>Reload</button> to use the new version.
-	</div>
-{/if}
-
 <main>
+	{#if status.error}<p class="err" role="alert">{status.error}</p>{/if}
+	{#if status.updated}
+		<p class="card">ModelVault was updated to {s?.version}. <button onclick={() => location.reload()}>Reload</button></p>
+	{/if}
 	{@render children()}
 </main>
 
+<footer class="row">
+	<span>ModelVault {s?.version ?? ''}</span>
+	{#if s}
+		{#if !s.hf_token}<span class="err">No Hugging Face token</span>{/if}
+		{#if !s.civitai_token}<span class="err">No Civitai token</span>{/if}
+		<span class="identity">{s.user}</span>
+	{/if}
+</footer>
+</div>
+
 <style>
-	header {
-		display: flex;
-		align-items: center;
-		gap: 1.5rem;
-		padding: 0.6rem 1.2rem;
-		border-bottom: 1px solid var(--line);
-		flex-wrap: wrap;
+	.app { display: flex; flex-direction: column; min-height: 100dvh; }
+	header { border-bottom: 1px solid var(--line); background: var(--surface); }
+	.shell, main, footer { width: min(1240px, 100% - 2 * var(--gutter)); margin-inline: auto; }
+	.shell, nav, nav a, .brand, .storage { display: flex; align-items: center; }
+	.shell { gap: 2rem; }
+	.brand, nav a { color: var(--fg); text-decoration: none; gap: .4rem; }
+	.brand { font-weight: 700; font-size: 1.14rem; letter-spacing: -.03em; }
+	nav { gap: 1.45rem; }
+	nav a { height: 3.5rem; border-bottom: 2px solid transparent; padding-top: 2px; }
+	nav a:hover, nav a[aria-current] { color: var(--accent); border-color: currentColor; }
+	.storage { margin-left: auto; gap: .65rem; font-size: .88rem; color: var(--muted); }
+	meter { width: 80px; }
+	main { padding-block: var(--section) 32px; flex: 1; }
+	footer { padding: 1rem 0; border-top: 1px solid var(--line); color: var(--muted); font-size: .85rem; }
+	.identity { margin-left: auto; }
+	@media (max-width: 960px) {
+		.shell { flex-wrap: wrap; gap: .4rem 1.3rem; padding-top: .65rem; }
+		nav { order: 3; width: 100%; }
+		nav a { height: 2.65rem; }
 	}
-	.brand {
-		font-weight: 700;
-		color: inherit;
-		text-decoration: none;
-	}
-	nav {
-		display: flex;
-		gap: 1rem;
-	}
-	nav a {
-		color: var(--muted);
-		text-decoration: none;
-	}
-	nav a.active {
-		color: inherit;
-		font-weight: 600;
-	}
-	.meters {
-		margin-left: auto;
-		display: flex;
-		gap: 1rem;
-		font-size: 0.85rem;
-		color: var(--muted);
-		align-items: center;
-		flex-wrap: wrap;
-	}
-	.pool {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.4rem;
-	}
-	.bar {
-		display: inline-block;
-		width: 70px;
-		height: 6px;
-		background: var(--line);
-		border-radius: 3px;
-		overflow: hidden;
-	}
-	.bar span {
-		display: block;
-		height: 100%;
-		background: var(--accent);
-	}
-	.warn {
-		color: var(--bad);
-	}
-	.user {
-		color: inherit;
-	}
-	.machines {
-		color: inherit;
-	}
-	.updated {
-		padding: 0.5rem 1.2rem;
-		background: color-mix(in srgb, var(--accent) 15%, transparent);
-		border-bottom: 1px solid var(--accent);
-	}
-	main {
-		padding: 1rem 1.2rem 3rem;
-		max-width: 1200px;
-		margin: 0 auto;
+	@media (max-width: 580px) {
+		.storage { display: block; text-align: right; font-size: .75rem; }
+		.storage span { display: block; }
+		meter { display: none; }
 	}
 </style>

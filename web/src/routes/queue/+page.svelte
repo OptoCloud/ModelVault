@@ -1,5 +1,6 @@
 <script>
-	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import { onMount, tick } from 'svelte';
 	import { get, post } from '#lib/api.js';
 	import { bytes, ago } from '#lib/format.js';
 	import Share from '#lib/Share.svelte';
@@ -76,7 +77,13 @@
 	}
 
 	onMount(() => {
-		load();
+		const item = Number(page.url.searchParams.get('item'));
+		if (Number.isSafeInteger(item) && item > 0) open = item;
+		load().then(async () => {
+			if (!open) return;
+			await tick();
+			document.getElementById('item-' + open)?.scrollIntoView({ block: 'start' });
+		});
 		loadTidy();
 		const t = setInterval(load, 2000);
 		return () => clearInterval(t);
@@ -310,16 +317,28 @@
 		}}>Stop seeding</button>
 	</div>
 {/each}
-<div class="row head">
+<div class="row title">
 	<h1>Queue &amp; library</h1>
 	{#if queue.count}
 		<span class="muted">
 			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed}{` · about ${duration(queue.eta)} at ${bytes(queue.speed)}/s`}{/if}
-            {#each queue.running as it}
-                <div class="small">{it.source === 'hf' ? 'Hugging Face' : 'Civitai'} · {it.title} · {it.speed ? bytes(it.speed) + '/s' : phaseText[it.phase] ?? 'starting'}</div>
-            {/each}
 		</span>
 	{/if}
+</div>
+{#if queue.running.length}
+	<section class="downloads" aria-label="Active downloads">
+		{#each queue.running as it (it.id)}
+			<article>
+				<strong>{it.source === 'hf' ? 'Hugging Face' : 'Civitai'}</strong>
+				<span class="name">{it.title}</span>
+				<div class="meter"><span style:width={progress(it) * 100 + '%'}></span></div>
+				<span class="right">{(progress(it) * 100).toFixed(1)}%</span>
+				<span class="right muted">{it.speed ? bytes(it.speed) + '/s' : phaseText[it.phase] ?? 'starting'}</span>
+			</article>
+		{/each}
+	</section>
+{/if}
+<div class="row head">
 	{#if tidy.length}
 		<button onclick={() => (showTidy = !showTidy)} title="Bring items queued by older versions in line with today's pick rules">Tidy ({tidy.length})</button>
 	{/if}
@@ -399,7 +418,7 @@
 {#if !shown.length}
 	<p class="muted">{items.length ? 'Nothing matches the filter.' : 'Nothing queued yet. Search for something to archive.'}</p>
 {:else}
-	<table>
+	<div class="scroll"><table>
 		<thead>
 			<tr>
 				<th>Item</th>
@@ -421,7 +440,7 @@
 						</td>
 					</tr>
 				{/if}
-				<tr>
+				<tr id="item-{it.id}">
 					<td class:nested={grouped && nested(it)}>
 						{#if grouped}<span class="tier t{it.group?.tier ?? 1}">{TIER[it.group?.tier ?? 1]}</span>{/if}
 						<button class="link" onclick={() => toggle(it)}>{it.title}</button>
@@ -463,21 +482,21 @@
 						<div class="muted small">{it.repo_files ? `${it.file_count} of ${it.repo_files} files` : `${it.file_count} files`}</div>
 					</td>
 					<td>{#if it.archive_only}<span class="chip" title="Kept to have it, not judged against your machines">archive</span>{:else}<FitBadge fit={it.fit} compact />{/if}</td>
-					<td class="actions">
+					<td class="actions"><div class="row">
 						{#if it.source === 'hf'}<a class="button" href={editHref(it)} title="Change which files of this revision are fetched">Edit files</a>{/if}
 						{#if active(it)}
 							<button onclick={() => act(it, 'cancel')}>Cancel</button>
 						{/if}
 						{#if it.status === 'failed' || it.status === 'cancelled'}
 							<button onclick={() => act(it, 'retry')}>Resume</button>
-                            {#if it.torrent}<button onclick={() => act(it, 'direct')}>Retry via Hub</button>{/if}
+							{#if it.torrent}<button onclick={() => act(it, 'direct')}>Retry via Hub</button>{/if}
 							{#if !it.done_files}<button onclick={() => act(it, 'remove')} title="Forget it; partial files are cleared">Remove</button>{/if}
 						{/if}
 						{#if it.status === 'done'}
 							<button onclick={() => act(it, 'verify')} title="Re-read every file and check its hash">Verify</button>
 						{/if}
 						{#if notes[it.id]}<div class="small">{notes[it.id]}</div>{/if}
-					</td>
+					</div></td>
 				</tr>
 				{#if open === it.id && detail}
 					<tr class="detail">
@@ -547,21 +566,38 @@
 				{/if}
 			{/each}
 		</tbody>
-	</table>
+	</table></div>
 {/if}
 
 <style>
-	h1 {
-		font-size: 1.3rem;
-		margin: 0.2rem 0 0.8rem;
+	h1 { margin: 0; }
+	.title { margin-bottom: 16px; gap: 4px 16px; }
+	.downloads { margin-bottom: 1rem; border-top: 1px solid var(--line); }
+	.downloads article {
+		display: grid;
+		grid-template-columns: 8rem minmax(0,1fr) 20% 4rem 12rem;
+		align-items: center;
+		gap: .8rem;
+		padding: .55rem .7rem;
+		border-bottom: 1px solid var(--line);
 	}
+	.name { overflow-wrap: anywhere; }
+	.right { text-align: right; }
+	@media (max-width: 760px) {
+		.downloads article { grid-template-columns: minmax(0,1fr) 56px 108px; gap: 6px 8px; padding: 12px 0; }
+		.name { grid-column: 2 / 4; text-align: right; }
+		.downloads .right { font-size: .86rem; }
+		.downloads strong { grid-column: 1; overflow-wrap: anywhere; }
+	}
+	.scroll > table { min-width: 830px; }
+	tr[id] { scroll-margin-top: 1rem; }
 	.spacer {
 		flex: 1;
 	}
 	.small {
 		font-size: 0.82rem;
 	}
-	button.link {
+	button.link, button.link:hover {
 		background: none;
 		border: none;
 		padding: 0;
@@ -598,8 +634,11 @@
 		background: var(--accent);
 	}
 	.actions {
-		white-space: nowrap;
+		min-width: 170px; max-width: 260px;
 	}
+	.actions .row { gap: 6px; }
+	.actions .button, .actions button { display: inline-flex; align-items: center; min-height: 30px; line-height: 1.4; }
+	button.link { min-height: 0; }
 	.pick {
 		font-size: 0.85rem;
 		margin: 0.1rem 0;
@@ -610,14 +649,13 @@
 		margin-left: 0.4rem;
 	}
 	.head {
-		gap: 1rem;
+		margin-block: 16px; gap: 12px;
 	}
 	a.button {
 		display: inline-block;
 		font-size: 0.82rem;
 		padding: 0.2rem 0.5rem;
-		border: 1px solid var(--line);
-		border-radius: 4px;
+		border-radius: var(--control-radius);
 		text-decoration: none;
 		color: inherit;
 	}
@@ -676,5 +714,36 @@
 	}
 	td.mono {
 		word-break: break-all;
+	}
+	@media (max-width: 880px) {
+		.scroll > table, .scroll > table > tbody { display: block; min-width: 0; }
+		.scroll > table > thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+		.scroll > table > tbody > tr {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) auto;
+			padding: 16px 0; gap: 8px 12px;
+			border-top: 1px solid var(--line);
+		}
+		.scroll > table > tbody > tr > td {
+			grid-column: 1 / -1;
+			min-width: 0;
+			max-width: none;
+			border: 0;
+			padding: 0;
+		}
+		.scroll > table > tbody > tr[id] > td:nth-child(2) { grid-column: 1; }
+		.scroll > table > tbody > tr[id] > td.num { grid-column: 2; }
+		.detail > td { overflow-x: auto; }
+		tr[id] > td:nth-child(4):not(:has(*)) { display: none; }
+		.detail table, .detail tbody { display: block; }
+		.detail table tr { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+		.detail table td { border: 0; padding: 0; }
+		.detail table td:first-child { width: 100%; }
+		.actions button, a.button { padding: .45rem .75rem; line-height: 1.5; }
+		.head .spacer { display: none; }
+		.head { justify-content: space-between; gap: 8px; }
+		.head .copy { width: 100%; gap: 8px; }
+		.copy select { flex: 1; }
+		.head select { max-width: 100%; }
 	}
 </style>

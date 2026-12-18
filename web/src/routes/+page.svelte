@@ -1,9 +1,9 @@
 <script>
 	import { onMount } from 'svelte';
-	import { goto } from '$app/navigation';
+	import { goto, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.js';
-	import { count, ago } from '#lib/format.js';
+	import { count, bytes, ago } from '#lib/format.js';
 
 	const sources = [
 		{ id: 'hf-model', label: 'Hugging Face models' },
@@ -14,8 +14,24 @@
 	let source = $state(page.url.searchParams.get('source') ?? 'hf-model');
 	let q = $state(page.url.searchParams.get('q') ?? '');
 	let results = $state([]);
+	let recent = $state([]);
+	let searched = $state(false);
+	let request = 0;
 	let loading = $state(false);
 	let error = $state('');
+
+	function reset() {
+		request++;
+		searched = false;
+		loading = false;
+		results = [];
+		error = '';
+		const u = new URL(page.url);
+		u.searchParams.delete('q');
+		u.searchParams.set('source', source);
+		replaceState(u, page.state);
+	}
+
 	let hideDerived = $state(true);
 	let inList = $state({}); // repo -> status of its newest item
 
@@ -58,19 +74,24 @@
 		error = '';
 		const d = direct(q);
 		if (d) return goto(d);
-		if (!q.trim()) return;
+		if (!q.trim()) return reset();
+		const id = ++request;
+		results = [];
+		searched = true;
 		loading = true;
 		const u = new URL(page.url);
 		u.searchParams.set('q', q);
 		u.searchParams.set('source', source);
-		history.replaceState(history.state, '', u);
+		replaceState(u, page.state);
 		try {
-			results = (await get('/api/search', { source, q })) ?? [];
+			const found = await get('/api/search', { source, q });
+			if (id === request) results = found ?? [];
 		} catch (err) {
+			if (id !== request) return;
 			error = err.message;
 			results = [];
 		} finally {
-			loading = false;
+			if (id === request) loading = false;
 		}
 	}
 
@@ -78,6 +99,7 @@
 		if (page.url.searchParams.get('q')) search();
 		try {
 			const items = (await get('/api/items')) ?? [];
+			recent = items.filter(i => i.status !== 'cancelled').slice(0, 12);
 			const m = {};
 			for (const i of items) if (i.status !== 'cancelled' && !(i.repo in m)) m[i.repo] = i.status;
 			inList = m;
@@ -92,20 +114,16 @@
 	}
 </script>
 
-<form class="row search" onsubmit={search}>
-	<select bind:value={source} aria-label="Source">
+<form onsubmit={search}>
+	<select value={source} aria-label="Source" onchange={(event) => { source = event.currentTarget.value; reset(); }}>
 		{#each sources as s}<option value={s.id}>{s.label}</option>{/each}
 	</select>
-	<input
-		type="search"
-		bind:value={q}
-		placeholder="Search, or paste a Hugging Face / Civitai link"
-		aria-label="Search"
-	/>
+	<input type="search" bind:value={q} oninput={() => { if (searched) reset(); }}
+		placeholder="Name or URL" aria-label="Search" />
 	<button class="primary" disabled={loading}>{loading ? 'Searching…' : 'Search'}</button>
 	{#if source !== 'civitai'}
-		<label class="muted" title="Uncensored, abliterated, distilled, merged, MLX and NVFP4 variants">
-			<input type="checkbox" bind:checked={hideDerived} /> hide derivatives
+		<label title="Uncensored, abliterated, distilled, merged, MLX and NVFP4 variants">
+			<input type="checkbox" bind:checked={hideDerived} /> Hide derivatives
 		</label>
 	{/if}
 </form>
@@ -113,7 +131,8 @@
 {#if error}<p class="err">{error}</p>{/if}
 
 {#if shownResults.length}
-	<table>
+	<h2>{shownResults.length} {shownResults.length === 1 ? 'result' : 'results'}</h2>
+	<div class="scroll"><table class="results">
 		<thead>
 			<tr>
 				<th>{source === 'civitai' ? 'Model' : 'Repository'}</th>
@@ -134,8 +153,8 @@
 							{#if inList[String(r.id)]}<span class="chip fits">in list: {inList[String(r.id)]}</span>{/if}
 						</td>
 						<td><span class="chip">{r.type}</span></td>
-						<td class="num">{count(r.stats?.downloadCount)}</td>
-						<td class="num">{r.modelVersions?.length ?? 0}</td>
+						<td class="num"><span class="mobile">Downloads </span>{count(r.stats?.downloadCount)}</td>
+						<td class="num"><span class="mobile">Versions </span>{r.modelVersions?.length ?? 0}</td>
 					</tr>
 				{:else}
 					<tr>
@@ -146,40 +165,69 @@
 							{#if inList[r.id]}<span class="chip fits">in list: {inList[r.id]}</span>{/if}
 						</td>
 						<td>{#if r.pipeline_tag}<span class="chip">{r.pipeline_tag}</span>{/if}</td>
-						<td class="num">{count(r.downloads)}</td>
+						<td class="num"><span class="mobile">Downloads </span>{count(r.downloads)}</td>
 						<td class="muted">{licence(r)}</td>
-						<td class="num muted">{ago(r.lastModified)}</td>
+						<td class="num muted"><span class="mobile">Updated </span>{ago(r.lastModified)}</td>
 					</tr>
 				{/if}
 			{/each}
 		</tbody>
 	</table>
-{:else if !loading && q && !error}
-	<p class="muted">{results.length ? `Only derivatives found (${results.length}); untick "hide derivatives" to see them.` : 'Nothing found.'}</p>
-{:else if !q}
-	<div class="card intro">
-		<p>
-			Search a source, open a repository or model, pick what to download, and press Download. Each
-			file is checked against the hash its source publishes, stored once under its hash however many
-			models share it, and given its normal name in the library.
-		</p>
-		<p class="muted">
-			Each size is judged on each of <a href="/settings">your machines</a>: <em>fits</em> (all in graphics
-			memory), <em>runs</em> (a mixture of experts with its experts in system RAM, still quick),
-			<em>slow</em> (spills to the CPU) or <em>won't run</em>.
-		</p>
 	</div>
+{:else if searched && !loading && !error}
+	<p class="muted">{results.length ? 'Only derivatives found. Uncheck “Hide derivatives” to see them.' : 'No matches. Try another name or source.'}</p>
+{:else if !searched && recent.length}
+	<h2>Recent picks</h2>
+	<table class="recent">
+		<thead>
+			<tr><th>Item</th><th>Source</th><th>Revision</th><th>Status</th><th class="num">Size</th><th class="num">Added</th></tr>
+		</thead>
+		<tbody>
+			{#each recent as it (it.id)}
+				<tr>
+					<td><a href="/queue?item={it.id}">{it.title || it.repo}</a></td>
+					<td>{it.source === 'hf' ? 'Hugging Face' : 'Civitai'}</td>
+					<td class="mono muted">{it.revision.slice(0, 12)}</td>
+					<td class:err={it.status === 'failed'} class:done={it.status === 'done'}>{it.status}</td>
+					<td class="num">{bytes(it.total_bytes)}</td>
+					<td class="num muted">{ago(it.created_at)}</td>
+				</tr>
+			{/each}
+		</tbody>
+	</table>
 {/if}
 
 <style>
-	.search {
-		margin-bottom: 1rem;
+	form { display: flex; align-items: center; gap: var(--gap); margin-bottom: var(--section); }
+	form > input { min-width: 0; flex: 1; }
+	form > input, select, button { height: 40px; border-radius: 10px; }
+	button { padding-inline: 1.5rem; }
+	label { margin-left: 4px; cursor: pointer; white-space: nowrap; }
+	.mobile { display: none; }
+	.results td:first-child a { margin-right: 6px; }
+	.done { color: var(--good); }
+	.recent td:first-child { width: 42%; }
+	@media (max-width: 780px) {
+		.results, .results tbody { display: block; }
+		.results thead { display: none; }
+		.results tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+		.results td { border: none; padding: 0; }
+		.results td:first-child { flex: 0 0 100%; }
+		.results td:not(:first-child) { font-size: .86rem; color: var(--muted); }
+		.mobile { display: inline; }
+		form { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+		form > input { grid-column: 1; grid-row: 2; }
+		form button { grid-column: 2; grid-row: 2; }
+		form label { grid-column: 2; grid-row: 1; }
+		.recent :is(th, td):nth-child(3), .recent :is(th, td):nth-child(6) { display: none; }
 	}
-	.search input {
-		flex: 1;
-		min-width: 240px;
-	}
-	.intro p {
-		margin: 0.3rem 0;
+	@media (max-width: 540px) {
+		.recent :is(th, td):nth-child(2) { display: none; }
+		label { margin-left: 0; font-size: .85rem; }
+		.recent td:first-child { width: auto; }
+		.recent :is(th,td):first-child { padding-left: 4px; }
+		.recent .num { padding-right: 4px; }
+		.recent td:nth-child(4) { white-space: nowrap; }
+		button { padding-inline: .8rem; }
 	}
 </style>
