@@ -168,6 +168,17 @@ CREATE TABLE IF NOT EXISTS download (
   FOREIGN KEY (revision_id, path) REFERENCES revision_file(revision_id, path)
 );
 CREATE INDEX IF NOT EXISTS download_blob ON download(sha256);
+CREATE TABLE IF NOT EXISTS torrent_plan (
+ pick_id INTEGER PRIMARY KEY REFERENCES pick(id) ON DELETE CASCADE,
+ descriptor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery (
+ pick_id INTEGER NOT NULL,
+ path TEXT NOT NULL,
+ transport TEXT NOT NULL,
+ PRIMARY KEY(pick_id,path),
+ FOREIGN KEY(pick_id,path) REFERENCES download(pick_id,path) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS follow (
   repo_id     INTEGER PRIMARY KEY REFERENCES repo(id),
   ref         TEXT NOT NULL,              -- the branch or tag watched
@@ -530,6 +541,7 @@ type Model struct {
 
 // Pick is one thing the user asked for, with what the catalog knows about it.
 type Pick struct {
+	Torrent     bool   `json:"torrent,omitempty"`
 	ID          int64  `json:"id"`
 	RevisionID  int64  `json:"revision_id"`
 	RepoID      int64  `json:"repo_id"`
@@ -570,19 +582,20 @@ type Pick struct {
 }
 
 type PickFile struct {
-	Path   string `json:"path"`
-	URL    string `json:"-"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256,omitempty"` // published upstream
-	GitOID string `json:"git_oid,omitempty"`
-	Blob   string `json:"blob,omitempty"` // the stored bytes' SHA-256, once done
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
+	Transport string `json:"transport,omitempty"`
+	Path      string `json:"path"`
+	URL       string `json:"-"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256,omitempty"` // published upstream
+	GitOID    string `json:"git_oid,omitempty"`
+	Blob      string `json:"blob,omitempty"` // the stored bytes' SHA-256, once done
+	Status    string `json:"status"`
+	Error     string `json:"error,omitempty"`
 }
 
 const pickCols = `p.id, p.revision_id, rp.id, src.name, rp.repo_type, rp.ext_id, o.name, o.role, rp.title, r.ref, r.label,
   p.folder, p.dest, p.status, p.error, p.archive_only, p.requested_by, p.created_at, p.updated_at, p.finished_at,
-  rp.page_url, rp.gated,
+  rp.page_url, rp.gated, EXISTS(SELECT 1 FROM torrent_plan tp WHERE tp.pick_id=p.id),
   f.repo_id IS NOT NULL, COALESCE(f.ref,''), COALESCE(f.latest_ref,''), COALESCE(f.checked_at,''),
   CAST(COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id),0) AS BIGINT),
   CAST(COALESCE((SELECT SUM(rf.size) FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path WHERE d.pick_id=p.id AND d.status='done'),0) AS BIGINT),
@@ -611,7 +624,7 @@ func scanPick(sc interface{ Scan(...any) error }) (*Pick, error) {
 	var mid sql.NullInt64
 	err := sc.Scan(&p.ID, &p.RevisionID, &p.RepoID, &p.Source, &p.RepoType, &p.Repo, &p.Owner, &p.OwnerRole, &p.Title,
 		&p.Revision, &p.Label, &p.Folder, &p.Dest, &p.Status, &p.Error, &p.ArchiveOnly, &p.RequestedBy, &p.CreatedAt,
-		&p.UpdatedAt, &p.FinishedAt, &p.Page, &p.Gated, &p.Follow, &p.FollowRef, &p.LatestRef, &p.CheckedAt,
+		&p.UpdatedAt, &p.FinishedAt, &p.Page, &p.Gated, &p.Torrent, &p.Follow, &p.FollowRef, &p.LatestRef, &p.CheckedAt,
 		&p.TotalBytes, &p.DoneBytes, &p.FileCount, &p.DoneFiles, &p.RepoFiles,
 		&mid, &m.Name, &m.Family, &m.Org, &m.Relation, &m.Architecture, &m.License, &m.ParamsTotal, &m.ParamsActive,
 		&m.MoE, &m.Edited)
@@ -626,7 +639,19 @@ func scanPick(sc interface{ Scan(...any) error }) (*Pick, error) {
 }
 
 func (s *Store) ListPicks(ctx context.Context) ([]*Pick, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+pickCols+pickFrom+` ORDER BY p.id DESC`)
+	return s.listPicks(ctx, " ORDER BY p.id DESC")
+}
+func (s *Store) MirrorPicks(ctx context.Context, kind, repo, rev string) ([]*Pick, error) {
+	if rev == "main" {
+		rev = ""
+	}
+	return s.listPicks(ctx, ` WHERE p.status='done' AND src.name='hf' AND rp.repo_type=? AND rp.ext_id=? AND (r.ref=? OR CAST(? AS TEXT)='') ORDER BY p.id DESC LIMIT 1`, kind, repo, rev, rev)
+}
+func (s *Store) RunningPicks(ctx context.Context) ([]*Pick, error) {
+	return s.listPicks(ctx, " WHERE p.status='running'")
+}
+func (s *Store) listPicks(ctx context.Context, suffix string, args ...any) ([]*Pick, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+pickCols+pickFrom+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -657,7 +682,7 @@ func (s *Store) GetPick(ctx context.Context, id int64) (*Pick, error) {
 }
 
 func (s *Store) PickFiles(ctx context.Context, id int64) ([]PickFile, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT d.path, rf.url, rf.size, rf.sha256, rf.git_oid, COALESCE(d.sha256,''), d.status, d.error
+	rows, err := s.db.QueryContext(ctx, `SELECT d.path, rf.url, rf.size, rf.sha256, rf.git_oid, COALESCE(d.sha256,''), d.status, d.error, COALESCE((SELECT transport FROM delivery x WHERE x.pick_id=d.pick_id AND x.path=d.path),'')
 	  FROM download d JOIN revision_file rf ON rf.revision_id=d.revision_id AND rf.path=d.path
 	  WHERE d.pick_id=?`, id)
 	if err != nil {
@@ -667,7 +692,7 @@ func (s *Store) PickFiles(ctx context.Context, id int64) ([]PickFile, error) {
 	var out []PickFile
 	for rows.Next() {
 		var f PickFile
-		if err := rows.Scan(&f.Path, &f.URL, &f.Size, &f.SHA256, &f.GitOID, &f.Blob, &f.Status, &f.Error); err != nil {
+		if err := rows.Scan(&f.Path, &f.URL, &f.Size, &f.SHA256, &f.GitOID, &f.Blob, &f.Status, &f.Error, &f.Transport); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -707,6 +732,9 @@ func (s *Store) ExistingPick(ctx context.Context, revID int64) (int64, error) {
 }
 
 func (s *Store) CreatePick(ctx context.Context, revID int64, folder, dest, by string, archiveOnly bool, paths []string) (int64, error) {
+	return s.CreateWithPlan(ctx, revID, folder, dest, by, archiveOnly, paths, "")
+}
+func (s *Store) CreateWithPlan(ctx context.Context, revID int64, folder, dest, by string, archiveOnly bool, paths []string, plan string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -726,7 +754,21 @@ func (s *Store) CreatePick(ctx context.Context, revID int64, folder, dest, by st
 			return 0, fmt.Errorf("%s: %w", p, err)
 		}
 	}
+	if plan != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO torrent_plan(pick_id,descriptor) VALUES (?,?)`, pid, plan); err != nil {
+			return 0, err
+		}
+	}
 	return pid, tx.Commit()
+}
+
+func (s *Store) TorrentPlan(ctx context.Context, id int64) (string, error) {
+	var plan string
+	err := s.db.QueryRowContext(ctx, `SELECT descriptor FROM torrent_plan WHERE pick_id=?`, id).Scan(&plan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return plan, err
 }
 
 // NextQueued returns the oldest queued pick, or nil.
@@ -742,6 +784,16 @@ func (s *Store) NextQueued(ctx context.Context, source string) (*Pick, error) {
 	return s.GetPick(ctx, n)
 }
 
+// Transition only if the queued item was not cancelled or claimed in the meantime.
+func (s *Store) FromQueue(ctx context.Context, id int64, status string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE pick SET status=?,updated_at=?,error='' WHERE id=? AND status='queued'`, status, now(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *Store) SetStatus(ctx context.Context, id int64, status, msg string) error {
 	fin := ""
 	if status == "done" || status == "failed" || status == "cancelled" {
@@ -753,8 +805,13 @@ func (s *Store) SetStatus(ctx context.Context, id int64, status, msg string) err
 }
 
 // Requeue moves a finished, failed or cancelled pick back to the queue; failed files retry.
-func (s *Store) Requeue(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE pick SET status='queued', error='', updated_at=? WHERE id=? AND status IN ('failed','cancelled','done')`, now(), id)
+func (s *Store) Requeue(ctx context.Context, id int64, direct bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE pick SET status='queued', error='', updated_at=? WHERE id=? AND status IN ('failed','cancelled','done')`, now(), id)
 	if err != nil {
 		if isUnique(err) {
 			return fmt.Errorf("another item of this revision is active; edit that one")
@@ -764,12 +821,22 @@ func (s *Store) Requeue(ctx context.Context, id int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("item %d is not failed, cancelled or done", id)
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE download SET status='pending', error='' WHERE pick_id=? AND status='failed'`, id)
-	return err
+	if direct {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM torrent_plan WHERE pick_id=?`, id); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE download SET status='pending', error='' WHERE pick_id=? AND status='failed'`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FileDone records that a file's bytes are in the store under their hash.
 func (s *Store) FileDone(ctx context.Context, id int64, path, sha string, size int64) error {
+	return s.Delivered(ctx, id, path, sha, size, "")
+}
+func (s *Store) Delivered(ctx context.Context, id int64, path, sha string, size int64, transport string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -780,6 +847,11 @@ func (s *Store) FileDone(ctx context.Context, id int64, path, sha string, size i
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE download SET status='done', error='', sha256=? WHERE pick_id=? AND path=?`, sha, id, path); err != nil {
 		return err
+	}
+	if transport != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO delivery(pick_id,path,transport) VALUES (?,?,?) ON CONFLICT(pick_id,path) DO UPDATE SET transport=excluded.transport`, id, path, transport); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

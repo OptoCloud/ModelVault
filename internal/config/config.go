@@ -11,23 +11,28 @@ import (
 )
 
 type Config struct {
-	Mirror         bool
-	Addr           string
-	Root           string // archive root; every item lives below it
-	DB             string
-	HFToken        string
-	CivitaiToken   string
-	HFEndpoint     string
-	CivitaiAPI     string
-	PoolBytes      int64   // usable size of the pool under Root; 0 = use the filesystem's own size
-	MaxFill        float64 // refuse a download that would take the pool past this fraction
-	TrustedProxies []netip.Prefix
-	UserHeader     string
-	NoAuth         bool // development only: every request is user "dev"
+	Torrents, BlockTrace bool
+	Witnesses            []string
+	Mirror               bool
+	Addr                 string
+	Root                 string // archive root; every item lives below it
+	DB                   string
+	HFToken              string
+	CivitaiToken         string
+	HFEndpoint           string
+	CivitaiAPI           string
+	PoolBytes            int64   // usable size of the pool under Root; 0 = use the filesystem's own size
+	MaxFill              float64 // refuse a download that would take the pool past this fraction
+	TrustedProxies       []netip.Prefix
+	UserHeader           string
+	NoAuth               bool // development only: every request is user "dev"
 }
 
 func Load() (*Config, error) {
 	c := &Config{
+		Torrents:   os.Getenv("MODELVAULT_TORRENTS") == "1",
+		BlockTrace: os.Getenv("MODELVAULT_BLOCK_TRACE") == "1",
+		Witnesses:  strings.Fields(strings.ToLower(os.Getenv("MODELVAULT_WITNESSES"))),
 		Mirror:     os.Getenv("MODELVAULT_MIRROR") == "1",
 		Addr:       env("MODELVAULT_ADDR", ":8080"),
 		Root:       env("MODELVAULT_ROOT", "/srv/ai"),

@@ -25,6 +25,25 @@
 	let addonSel = $state({}); // add-on key -> chosen precision
 	let filter = $state('');
 	let kind = $state('other');
+	let transport = $state('hub');
+	let magnet = $state('');
+	let torrents = $state();
+
+	async function descriptor() {
+		if (transport === 'hub') return '';
+		if (transport === 'openface') return 'openface';
+		if (transport === 'magnet') {
+			if (!magnet.trim().startsWith('magnet:?')) throw new Error('Enter a magnet link.');
+			return magnet.trim();
+		}
+		const file = torrents?.[0];
+		if (!file || file.size > 3_000_000) throw new Error('Select a .torrent file up to 3 MB.');
+		const data = new Uint8Array(await file.arrayBuffer());
+		let raw = '';
+		for (let i = 0; i < data.length; i += 8192) raw += String.fromCharCode(...data.subarray(i, i + 8192));
+		return btoa(raw);
+	}
+
 	let follow = $state(true);
 	let archiveOnly = $state(false);
 	let fit = $state(null);
@@ -177,6 +196,7 @@
 			}
 			await post('/api/items', {
 				source: 'hf',
+				torrent: await descriptor(),
 				repo_type: type,
 				repo,
 				ref,
@@ -338,6 +358,21 @@
 					{/each}
 				</select>
 			</label>
+			{#if status.data?.torrents && !editId && !data.info.gated && !data.info.private}
+				<label>Download via
+					<select bind:value={transport}>
+						<option value="hub">Hugging Face</option>
+						<option value="openface">OpenFace</option>
+						<option value="magnet">Magnet</option>
+						<option value="file">Torrent file</option>
+					</select>
+				</label>
+				{#if transport === 'magnet'}<input aria-label="Magnet link" placeholder="magnet:?" bind:value={magnet} />{/if}
+				{#if transport === 'file'}<input aria-label="Torrent file" type="file" accept=".torrent" bind:files={torrents} />{/if}
+				{#if transport !== 'hub'}
+					<span class="warn small">Peers can see your IP. Only SHA-256 files use torrents. Git files still come from the Hub.</span>
+				{/if}
+			{/if}
 			<label title="Check for new revisions every 6 h; fetching them stays your call"><input type="checkbox" bind:checked={follow} disabled={!!editId} /> tell me about updates</label>
 			<label title="For keeping, not for running: skips the memory check"><input type="checkbox" bind:checked={archiveOnly} /> archive only</label>
 			<form class="row" onsubmit={reload}>

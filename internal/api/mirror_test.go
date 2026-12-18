@@ -3,14 +3,15 @@ package api
 import (
 	"crypto/sha256"
 	"fmt"
-	"github.com/OptoCloud/ModelVault/internal/fetch"
-	"github.com/OptoCloud/ModelVault/internal/store"
-	"github.com/OptoCloud/ModelVault/internal/storetest"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/OptoCloud/ModelVault/internal/fetch"
+	"github.com/OptoCloud/ModelVault/internal/store"
+	"github.com/OptoCloud/ModelVault/internal/storetest"
 )
 
 func TestMirror(t *testing.T) {
@@ -45,6 +46,7 @@ func TestMirror(t *testing.T) {
 		body         string
 	}{
 		{"GET", "/api/models/a/b/revision/main", 200, "dir/f"},
+		{"GET", "/api/models/a/b/tree/" + commit + "?recursive=true", 200, hash},
 		{"HEAD", "/a/b/resolve/main/dir/f", 200, ""},
 		{"GET", "/a/b/resolve/" + commit + "/dir/f", 206, "ell"},
 		{"GET", "/a/b/resolve/main/other", 404, ""},

@@ -88,7 +88,7 @@ func setup(log *slog.Logger, open func(string) (*store.Store, error)) (*app, err
 	hfc := &hf.Client{Endpoint: cfg.HFEndpoint, Token: cfg.HFToken, HTTP: client}
 	cvc := &civitai.Client{Endpoint: cfg.CivitaiAPI, Token: cfg.CivitaiToken, HTTP: client}
 	worker := fetch.NewWorker(&fetch.Worker{
-		Store: st, Root: cfg.Root, HF: hfc, Civitai: cvc, HTTP: client, Log: log,
+		Store: st, Root: cfg.Root, Torrents: cfg.Torrents, Witnesses: cfg.Witnesses, HF: hfc, Civitai: cvc, HTTP: client, Log: log,
 		Space: fetch.Space{Root: cfg.Root, PoolBytes: cfg.PoolBytes, MaxFill: cfg.MaxFill},
 	})
 	srv := &api.Server{Cfg: cfg, Store: st, Worker: worker, HF: hfc, Civitai: cvc, UI: web.FS(), Log: log, Version: version}
@@ -106,6 +106,9 @@ func serve(log *slog.Logger) error {
 	defer stop()
 
 	done := make(chan struct{})
+	if a.cfg.Torrents {
+		go a.srv.Seeds.Run(ctx)
+	}
 	go func() { a.worker.Run(ctx); close(done) }()
 	go func() {
 		a.worker.Export(ctx)

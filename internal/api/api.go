@@ -22,11 +22,13 @@ import (
 	"github.com/OptoCloud/ModelVault/internal/fetch"
 	"github.com/OptoCloud/ModelVault/internal/hf"
 	"github.com/OptoCloud/ModelVault/internal/store"
+	"github.com/OptoCloud/ModelVault/internal/swarm"
 )
 
 var Kinds = []string{"llm", "image", "audio", "embed", "vision", "dataset", "other"}
 
 type Server struct {
+	Seeds   swarm.Seeds
 	Cfg     *config.Config
 	Store   *store.Store
 	Worker  *fetch.Worker
@@ -47,6 +49,14 @@ func (s *Server) Handler() http.Handler {
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/status", s.status)
+	if s.Cfg.Torrents {
+		api.HandleFunc("POST /api/items/{id}/torrent", s.share)
+		api.HandleFunc("POST /api/items/{id}/seed", s.share)
+		api.HandleFunc("POST /api/seeds/{hash}/stop", func(w http.ResponseWriter, r *http.Request) {
+			s.Seeds.Stop(r.PathValue("hash"))
+			writeJSON(w, 200, s.Seeds.List())
+		})
+	}
 	api.HandleFunc("GET /api/search", s.search)
 	api.HandleFunc("GET /api/hf/repo", s.hfRepo)
 	api.HandleFunc("GET /api/civitai/model", s.civitaiModel)
@@ -56,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/items/{id}", s.getItem)
 	api.HandleFunc("POST /api/items/{id}/cancel", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/retry", s.itemAction)
+	api.HandleFunc("POST /api/items/{id}/direct", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/verify", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/follow", s.itemAction)
 	api.HandleFunc("POST /api/items/{id}/unfollow", s.itemAction)
@@ -194,15 +205,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	running := map[string]int64{}
-	picks, err := s.Store.ListPicks(r.Context())
+	picks, err := s.Store.RunningPicks(r.Context())
 	if err != nil {
 		fail(w, 500, err)
 		return
 	}
 	for _, p := range picks {
-		if p.Status == "running" {
-			running[p.Source] = p.ID
-		}
+		running[p.Source] = p.ID
 	}
 	pending, _ := s.Store.PendingBytes(r.Context(), 0)
 	targets, err := s.Store.Targets(r.Context())
@@ -211,7 +220,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"user": user(r), "space": u, "running": running, "pending_bytes": pending, "targets": targets,
+		"user": user(r), "space": u, "torrents": s.Cfg.Torrents, "seeds": s.Seeds.List(), "block_trace": s.Cfg.BlockTrace, "running": running, "pending_bytes": pending, "targets": targets,
 		"kinds": Kinds, "hf_token": s.HF.Token != "", "civitai_token": s.Civitai.Token != "",
 		"labs": catalog.Labs, "quantizers": catalog.Quantizers, "version": s.Version,
 	})

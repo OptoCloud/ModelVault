@@ -18,6 +18,7 @@ import (
 	"github.com/OptoCloud/ModelVault/internal/hf"
 	"github.com/OptoCloud/ModelVault/internal/safepath"
 	"github.com/OptoCloud/ModelVault/internal/store"
+	"github.com/OptoCloud/ModelVault/internal/swarm"
 )
 
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
@@ -106,6 +107,7 @@ func (s *Server) checkPick(ctx context.Context, kind string, files []store.RevFi
 // ---------------------------------------------------------------- create
 
 type createReq struct {
+	Torrent     string   `json:"torrent"`
 	Source      string   `json:"source"`    // hf | civitai
 	RepoType    string   `json:"repo_type"` // hf: model | dataset
 	Repo        string   `json:"repo"`      // hf: owner/name; civitai: model id
@@ -206,7 +208,17 @@ func (s *Server) createItem(w http.ResponseWriter, r *http.Request) {
 		fail(w, code, err)
 		return
 	}
-	id, err := s.Store.CreatePick(ctx, revID, folder, dest, user(r), req.ArchiveOnly, paths)
+	if req.Torrent != "" {
+		if !s.Cfg.Torrents || req.Source != "hf" || in.Gated || !slices.ContainsFunc(picked, func(f store.RevFile) bool { return f.SHA256 != "" }) {
+			fail(w, 400, errors.New("torrent needs an enabled server and a public Hub pick with SHA-256 files"))
+			return
+		}
+		if err := swarm.Validate(req.Torrent); err != nil {
+			fail(w, 400, err)
+			return
+		}
+	}
+	id, err := s.Store.CreateWithPlan(ctx, revID, folder, dest, user(r), req.ArchiveOnly, paths, req.Torrent)
 	if err != nil {
 		fail(w, 409, err)
 		return
@@ -433,11 +445,15 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 		case "running":
 			s.Worker.Cancel(p.ID)
 		case "queued":
-			err = s.Store.SetStatus(ctx, p.ID, "cancelled", "")
+			var cancelled bool
+			cancelled, err = s.Store.FromQueue(ctx, p.ID, "cancelled")
+			if err == nil && !cancelled {
+				s.Worker.Cancel(p.ID)
+			}
 		default:
 			err = fmt.Errorf("item is %s", p.Status)
 		}
-	case "retry":
+	case "retry", "direct":
 		// Old gated picks may have saved an LFS pointer as a Git blob.
 		if p.Source == "hf" && p.Gated && slices.ContainsFunc(p.Files, func(f store.PickFile) bool { return f.Status != "done" && f.GitOID != "" }) {
 			var rev *hfRevision
@@ -453,7 +469,7 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		if err = s.Store.Requeue(ctx, p.ID); err == nil {
+		if err = s.Store.Requeue(ctx, p.ID, action == "direct"); err == nil {
 			s.Worker.Wake()
 		}
 	case "verify":

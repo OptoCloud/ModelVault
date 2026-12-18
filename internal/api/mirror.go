@@ -24,15 +24,15 @@ func (s *Server) mirror() http.Handler {
 		handler := func(w http.ResponseWriter, r *http.Request) {
 			repo := r.PathValue("owner") + "/" + r.PathValue("repo")
 			rev := r.PathValue("revision")
-			picks, err := s.Store.ListPicks(r.Context())
+			if r.PathValue("tree") != "" {
+				rev = r.PathValue("tree")
+			}
+			picks, err := s.Store.MirrorPicks(r.Context(), kind, repo, rev)
 			if err != nil {
 				fail(w, 500, err)
 				return
 			}
 			for _, p := range picks {
-				if p.Source != "hf" || p.RepoType != kind || p.Repo != repo || p.Status != "done" || (rev != "" && rev != "main" && rev != p.Revision) {
-					continue
-				}
 				files, err := s.Store.PickFiles(r.Context(), p.ID)
 				if err != nil {
 					fail(w, 500, err)
@@ -50,6 +50,14 @@ func (s *Server) mirror() http.Handler {
 						s.serveBlob(w, r, f)
 						return
 					}
+					if r.PathValue("tree") != "" {
+						entry := map[string]any{"type": "file", "path": f.Path, "size": f.Size, "oid": f.GitOID}
+						if f.SHA256 != "" {
+							entry["lfs"] = map[string]any{"oid": f.SHA256, "size": f.Size}
+						}
+						siblings = append(siblings, entry)
+						continue
+					}
 					entry := map[string]any{"rfilename": f.Path, "size": f.Size}
 					if f.GitOID != "" {
 						entry["blobId"] = f.GitOID
@@ -61,6 +69,10 @@ func (s *Server) mirror() http.Handler {
 				if target != "" {
 					break
 				}
+				if r.PathValue("tree") != "" {
+					writeJSON(w, 200, siblings)
+					return
+				}
 				writeJSON(w, 200, map[string]any{"id": repo, "modelId": repo, "sha": p.Revision, "siblings": siblings, "private": true, "gated": p.Gated})
 				return
 			}
@@ -69,6 +81,7 @@ func (s *Server) mirror() http.Handler {
 		api := "GET /api/" + base + "/{owner}/{repo}"
 		mux.HandleFunc(api, handler)
 		mux.HandleFunc(api+"/revision/{revision}", handler)
+		mux.HandleFunc(api+"/tree/{tree}", handler)
 		files := http.NewServeMux()
 		root.Handle(prefix+"/", files)
 		files.HandleFunc("GET "+prefix+"/{owner}/{repo}/resolve/{revision}/{file...}", handler)

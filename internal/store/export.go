@@ -27,6 +27,7 @@ type CatalogEntry struct {
 }
 
 type CatalogFile struct {
+	Transport      string `json:"transport,omitempty"`
 	Path           string `json:"path"`
 	Size           int64  `json:"size"`
 	SHA256         string `json:"sha256"`
@@ -51,7 +52,7 @@ func (s *Store) Export(ctx context.Context) ([]byte, error) {
 			Library: "library/" + p.Dest, Page: p.Page, Model: p.Model}
 		for _, f := range files {
 			if f.Status == "done" && f.Blob != "" {
-				e.Files = append(e.Files, CatalogFile{Path: f.Path, Size: f.Size, SHA256: f.Blob,
+				e.Files = append(e.Files, CatalogFile{Transport: f.Transport, Path: f.Path, Size: f.Size, SHA256: f.Blob,
 					UpstreamSHA256: f.SHA256, UpstreamGitOID: f.GitOID, URL: f.URL})
 			}
 		}

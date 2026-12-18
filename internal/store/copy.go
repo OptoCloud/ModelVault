@@ -14,7 +14,7 @@ import (
 var tables = []string{
 	"setting", "org", "license", "family", "model", "source", "repo", "repo_model", "tag", "repo_tag",
 	"revision", "file_format", "revision_file", "quantization", "aux_kind", "component", "component_file",
-	"blob", "blob_check", "pick", "download", "follow", "hardware_target",
+	"blob", "blob_check", "pick", "download", "torrent_plan", "delivery", "follow", "hardware_target",
 }
 
 // Columns that are flags: 0/1 in SQLite, boolean in Postgres.

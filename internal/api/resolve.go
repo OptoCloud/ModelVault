@@ -71,7 +71,7 @@ func (s *Server) resolveHF(ctx context.Context, repoType, repo, ref string) (*hf
 	owner, _, _ := strings.Cut(repo, "/")
 	in := store.RevisionInput{
 		Source: "hf", ExtID: repo, Owner: owner, Title: repo, RepoType: repoType,
-		Gated: info.Gated != nil && info.Gated != false, Tags: info.Tags, Ref: info.SHA,
+		Gated: info.Private || info.Gated != nil && info.Gated != false, Tags: info.Tags, Ref: info.SHA,
 		Page: fmt.Sprintf("%s/%s%s", s.HF.Endpoint, map[string]string{"dataset": "datasets/"}[repoType], repo),
 	}
 	for _, f := range files {

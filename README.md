@@ -15,13 +15,45 @@ point llama.cpp, ComfyUI or anything else at directly, with a catalog of what ea
   extension, read-only. The same file in two repos is fetched and stored once.
 - **Normal names too.** `library/<kind>/hf/<owner>/<name>@<commit>/` holds hardlinks with the
   upstream names, for loaders, and a `SHA256SUMS` for `sha256sum -c` without the app; it takes no
-  extra space and `modelvault relink` rebuilds it.
+  extra space and ### Optional delivery and sharing
+
+**Mirror.** Set `HF_ENDPOINT=https://your-host/mirror` on a client authenticated by the same
+proxy as the UI. This read-only subset serves model and dataset metadata, recursive file lists
+and resolve URLs with HEAD and range support. Only completed local picks are visible. Pin the
+full commit for reproducibility. Here `main` means the newest completed pick by ID. A missing
+file returns 404 without fetching anything. The mirror shares the library’s access boundary,
+including gated files. Keep it behind the gate.
+
+**Downloading.** For a new public Hub pick, choose OpenFace, paste a magnet or select a
+`.torrent` up to 3 MB. Peers can see the server IP. The torrent must contain the exact paths
+and sizes. Shared v1 boundary pieces are refused. Git-only files use the Hub. The embedded
+client uses DHT and ignores trackers, external URLs and explicit peers in supplied descriptors.
+OpenFace additionally uses its pinned web seed. Configuring witness keys requires a matching
+signature. The Hub SHA-256 remains mandatory regardless of signatures. A mismatch goes to
+`quarantine/<actual SHA-256>` and the file error records the expected hash and witness.
+Review the error and use **Retry via Hub** to switch the remaining files to direct downloads.
+There is no override for a mismatched hash. Interrupted torrents restart the current file.
+The library JSON and catalog record the delivery method for new files.
+
+**Publishing.** Expand a completed public Hub pick and choose **Share** on a verified SHA-256
+file. Review the licence and TRACE coverage for the item and its base model. Coverage is
+user-supplied. Enter missing licences manually. Save a hybrid torrent locally or explicitly start
+a public seed. Saving metadata alone never starts seeding. No external catalog upload occurs.
+The server reads the blob in place, uses port 52731 TCP/UDP for seeds and allows five seeds.
+The aggregate upload cap is 20 MB/s except from 01:00 to 07:00 server time. Seeding ends at
+ratio 3, after 30 days, on manual stop or at shutdown. The queue shows active seeds.
+
+### Archive maintenance
+
+`modelvault relink` rebuilds it.
 - **Catalogued.** A relational catalog (SQLite, or PostgreSQL) records each file's model, family, relation to the
   original (quantized, finetune, ...), parameters, quantization and add-on kind (vision adapter,
   draft head, ...); wrong guesses can be corrected in the UI. `catalog.json` at the root mirrors
   it, so the archive explains itself without the app.
 - **Pinned.** Hugging Face picks are fetched at a resolved commit; Civitai picks per model version.
-- **Resumable.** Interrupted downloads continue from `.partial/<sha256>.part`; stalls are retried.
+- **Parallel queues.** Hugging Face and Civitai each run one pick at a time, oldest first.
+  They share disk reservations and reuse verified blobs across sources.
+- **Resumable.** Interrupted HTTP downloads continue from `.partial/<sha256>.part`; stalls are retried.
 - **Realistic to run.** Each pick is judged on each of your machines (graphics memory and system
   RAM, set under Machines): fits, runs with mixture-of-experts experts in RAM, spills to the CPU,
   or won't run, with the margin shown when it is close. What runs nowhere needs an explicit
@@ -46,6 +78,10 @@ One static binary, the UI embedded. Configuration is environment only:
 
 | Variable | Default | |
 |---|---|---|
+| `MODELVAULT_MIRROR` | off | set to `1` for authenticated Hub reads under `/mirror` |
+| `MODELVAULT_TORRENTS` | off | set to `1` to offer public torrent downloads and sharing |
+| `MODELVAULT_WITNESSES` | empty | space-separated trusted Ed25519 public keys in hex for OpenFace |
+| `MODELVAULT_BLOCK_TRACE` | off | set to `1` to block sharing items marked TRACE-covered |
 | `MODELVAULT_ADDR` | `:8080` | listen address |
 | `MODELVAULT_ROOT` | `/srv/ai` | archive root |
 | `MODELVAULT_DB` | `/var/lib/modelvault/modelvault.db` | queue and catalog: a file path is SQLite, a `postgres://` URL is PostgreSQL |
@@ -74,7 +110,7 @@ else are refused.
 
 ## Building
 
-Go 1.27, Node 22.17+ and pnpm:
+Go 1.27.4 or newer, Node 22.17+ and pnpm:
 
 ```sh
 make test build VERSION=v0.1.0   # dist/modelvault-linux-amd64

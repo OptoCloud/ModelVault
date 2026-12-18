@@ -22,7 +22,7 @@ func filled(t *testing.T, dsn string) {
 	defer s.Close()
 	r1 := rev(t, s, "Qwen/Qwen9-7B", strings.Repeat("1", 40), catalog.GuessModel("Qwen/Qwen9-7B", nil, "", nil))
 	r2 := rev(t, s, "unsloth/Qwen9-7B-GGUF", strings.Repeat("2", 40), catalog.GuessModel("unsloth/Qwen9-7B-GGUF", []string{"Qwen/Qwen9-7B"}, "quantized", nil))
-	a, err := s.CreatePick(ctx, r1, "llm", "llm/a", "me", true, []string{"m-Q8_0.gguf"})
+	a, err := s.CreateWithPlan(ctx, r1, "llm", "llm/a", "me", true, []string{"m-Q8_0.gguf"}, "openface")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func filled(t *testing.T, dsn string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FileDone(ctx, a, "m-Q8_0.gguf", shaB, 20); err != nil {
+	if err := s.Delivered(ctx, a, "m-Q8_0.gguf", shaB, 20, "torrent"); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.SetStatus(ctx, a, "done", "")

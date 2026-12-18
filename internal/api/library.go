@@ -58,14 +58,15 @@ type libraryGroup struct {
 }
 
 type libraryFile struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Status  string `json:"status"`
-	SHA256  string `json:"sha256,omitempty"` // published upstream
-	Blob    string `json:"blob,omitempty"`   // the stored bytes' SHA-256
-	Library string `json:"library"`          // library/.../path
-	Store   string `json:"store,omitempty"`  // store/ab/<sha>, once stored
-	Error   string `json:"error,omitempty"`
+	Transport string `json:"transport,omitempty"`
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	Status    string `json:"status"`
+	SHA256    string `json:"sha256,omitempty"` // published upstream
+	Blob      string `json:"blob,omitempty"`   // the stored bytes' SHA-256
+	Library   string `json:"library"`          // library/.../path
+	Store     string `json:"store,omitempty"`  // store/ab/<sha>, once stored
+	Error     string `json:"error,omitempty"`
 }
 
 func (s *Server) library(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +117,7 @@ func (s *Server) library(w http.ResponseWriter, r *http.Request) {
 			g := libraryGroup{Key: c.Key, Role: c.Role, AuxKind: c.AuxKind, Quant: c.Quant, Format: c.Format, IsCopy: c.IsCopy, Bytes: c.Bytes}
 			for _, path := range c.Paths {
 				f := byPath[path]
-				lf := libraryFile{Path: f.Path, Size: f.Size, Status: f.Status, SHA256: f.SHA256, Blob: f.Blob,
+				lf := libraryFile{Transport: f.Transport, Path: f.Path, Size: f.Size, Status: f.Status, SHA256: f.SHA256, Blob: f.Blob,
 					Library: it.Path + "/" + f.Path, Error: f.Error}
 				if len(f.Blob) == 64 {
 					lf.Store = "store/" + f.Blob[:2] + "/" + f.Blob

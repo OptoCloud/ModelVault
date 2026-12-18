@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 	import { get, post } from '#lib/api.js';
 	import { bytes, ago } from '#lib/format.js';
-	import { refreshStatus } from '#lib/status.svelte.js';
+	import Share from '#lib/Share.svelte';
+	import { status, refreshStatus } from '#lib/status.svelte.js';
 	import FitBadge from '#lib/FitBadge.svelte';
 
 	let items = $state([]);
@@ -16,7 +17,7 @@
 	let showTidy = $state(false);
 	let tidyPick = $state({}); // id -> { drop, archive } ticked
 	let tidyNote = $state('');
-	const phaseText = { starting: 'starting…', checking: 'checking the partial file…', downloading: 'downloading' };
+	const phaseText = { torrent: "fetching from peers", starting: 'starting…', checking: 'checking the partial file…', downloading: 'downloading' };
 
 	async function loadTidy() {
 		try {
@@ -299,6 +300,16 @@
 	}
 </script>
 
+{#each status.data?.seeds ?? [] as seed (seed.id)}
+	<div class="row">
+		<strong>Seeding {seed.name}</strong>
+		<span>{bytes(seed.uploaded)} uploaded · ratio {(seed.uploaded / seed.size).toFixed(2)}</span>
+		<button onclick={async () => {
+			try { await post('/api/seeds/' + seed.id + '/stop'); await refreshStatus(); }
+			catch (e) { error = e.message; }
+		}}>Stop seeding</button>
+	</div>
+{/each}
 <div class="row head">
 	<h1>Queue &amp; library</h1>
 	{#if queue.count}
@@ -459,6 +470,7 @@
 						{/if}
 						{#if it.status === 'failed' || it.status === 'cancelled'}
 							<button onclick={() => act(it, 'retry')}>Resume</button>
+                            {#if it.torrent}<button onclick={() => act(it, 'direct')}>Retry via Hub</button>{/if}
 							{#if !it.done_files}<button onclick={() => act(it, 'remove')} title="Forget it; partial files are cleared">Remove</button>{/if}
 						{/if}
 						{#if it.status === 'done'}
@@ -519,7 +531,11 @@
 									{#each detail.files as f (f.path)}
 										<tr>
 											<td class="mono">{f.path}</td>
-											<td>{f.status === 'done' ? '✓ verified' : f.status}{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
+											<td>{f.status === 'done' ? '✓ verified' : f.status}{#if f.transport} · {f.transport}{/if}
+											{#if status.data?.torrents && it.source === 'hf' && !it.gated && it.status === 'done' && f.sha256 && f.sha256 === f.blob}
+												<Share item={it} file={f} />
+											{/if}
+											{#if f.error}<span class="err"> {f.error}</span>{/if}</td>
 											<td class="num">{bytes(f.size)}</td>
 											<td class="mono muted" title={f.blob ? `store/${f.blob.slice(0, 2)}/${f.blob}` : 'hash published upstream'}>{(f.blob || f.sha256 || f.git_oid || '').slice(0, 12)}</td>
 										</tr>

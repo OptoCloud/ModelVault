@@ -166,3 +166,28 @@ func TestExport(t *testing.T) {
 		t.Fatalf("catalog.json: %s", b)
 	}
 }
+
+func TestTorrentPlanAndDirectRetry(t *testing.T) {
+	s := open(t)
+	ctx := t.Context()
+	r := rev(t, s, "org/test", strings.Repeat("a", 40), catalog.Guess{})
+	id, err := s.CreateWithPlan(ctx, r, "llm", "llm/a", "user", true, []string{"m-Q8_0.gguf"}, "openface")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := s.NextQueued(ctx, "hf"); err != nil || p == nil || !p.Torrent {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if ok, err := s.FromQueue(ctx, id, "cancelled"); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.FromQueue(ctx, id, "running"); ok || err != nil {
+		t.Fatal("claimed cancelled pick", err)
+	}
+	if err = s.Requeue(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+	if plan, err := s.TorrentPlan(ctx, id); err != nil || plan != "" {
+		t.Fatal(plan, err)
+	}
+}
