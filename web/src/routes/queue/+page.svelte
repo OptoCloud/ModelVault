@@ -258,8 +258,8 @@
 		const a = items.filter(active);
 		const left = a.reduce((t, i) => t + Math.max(i.total_bytes - i.done_bytes - (i.in_flight ?? 0), 0), 0);
 		const speed = a.reduce((t, i) => t + (i.speed ?? 0), 0);
-		const phase = a.find((i) => i.status === 'running')?.phase ?? '';
-		return { count: a.length, left, speed, eta: speed > 0 ? left / speed : 0, phase };
+		const running = a.filter((i) => i.status === 'running');
+		return { count: a.length, left, speed, eta: speed > 0 ? left / speed : 0, running };
 	});
 
 	function duration(s) {
@@ -303,7 +303,10 @@
 	<h1>Queue &amp; library</h1>
 	{#if queue.count}
 		<span class="muted">
-			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed}{` · about ${duration(queue.eta)} at ${bytes(queue.speed)}/s`}{:else if queue.phase}{` · ${phaseText[queue.phase]}`}{/if}
+			{queue.count} to fetch · {bytes(queue.left)} left{#if queue.speed}{` · about ${duration(queue.eta)} at ${bytes(queue.speed)}/s`}{/if}
+            {#each queue.running as it}
+                <div class="small">{it.source === 'hf' ? 'Hugging Face' : 'Civitai'} · {it.title} · {it.speed ? bytes(it.speed) + '/s' : phaseText[it.phase] ?? 'starting'}</div>
+            {/each}
 		</span>
 	{/if}
 	{#if tidy.length}
@@ -435,7 +438,7 @@
 						<span class="status {it.status}">{it.status}</span>
 						{#if it.status === 'done'}<span class="verified" title="Every file matched the hash its source publishes">✓ verified</span>{/if}
 						{#if it.status === 'queued'}
-							<div class="muted small">#{it.queue_pos} in queue{#if it.done_bytes > 0}{` · ${(progress(it) * 100).toFixed(1)}% already here`}{/if}</div>
+							<div class="muted small">#{it.queue_pos} in {it.source === 'hf' ? 'Hugging Face' : 'Civitai'} queue{#if it.done_bytes > 0}{` · ${(progress(it) * 100).toFixed(1)}% already here`}{/if}</div>
 						{:else if it.status === 'running' || (it.status !== 'done' && it.done_bytes > 0)}
 							<div class="prog"><span style="width:{progress(it) * 100}%"></span></div>
 							<div class="muted small">

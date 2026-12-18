@@ -730,9 +730,9 @@ func (s *Store) CreatePick(ctx context.Context, revID int64, folder, dest, by st
 }
 
 // NextQueued returns the oldest queued pick, or nil.
-func (s *Store) NextQueued(ctx context.Context) (*Pick, error) {
+func (s *Store) NextQueued(ctx context.Context, source string) (*Pick, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM pick WHERE status='queued' ORDER BY id LIMIT 1`).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT p.id `+pickFrom+` WHERE p.status='queued' AND src.name=? ORDER BY p.id LIMIT 1`, source).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

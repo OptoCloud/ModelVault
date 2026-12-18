@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -79,9 +80,12 @@ func newWorker(t *testing.T, root string) (*Worker, *store.Store) {
 
 // pick saves a revision with these files and queues all of them.
 func pick(t *testing.T, st *store.Store, repo, rev string, files []store.RevFile) *store.Pick {
+	return sourcePick(t, st, "hf", repo, rev, files)
+}
+func sourcePick(t *testing.T, st *store.Store, source, repo, rev string, files []store.RevFile) *store.Pick {
 	t.Helper()
 	ctx := context.Background()
-	revID, err := st.SaveRevision(ctx, store.RevisionInput{Source: "hf", ExtID: repo, Owner: strings.Split(repo, "/")[0],
+	revID, err := st.SaveRevision(ctx, store.RevisionInput{Source: source, ExtID: repo, Owner: strings.Split(repo, "/")[0],
 		Title: repo, RepoType: "model", Ref: rev, Files: files})
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +94,7 @@ func pick(t *testing.T, st *store.Store, repo, rev string, files []store.RevFile
 	for _, f := range files {
 		paths = append(paths, f.Path)
 	}
-	id, err := st.CreatePick(ctx, revID, "llm", "llm/hf/"+repo+"@"+rev[:12], "test", false, paths)
+	id, err := st.CreatePick(ctx, revID, "llm", "llm/"+source+"/"+repo+"@"+rev[:12], "test", false, paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +245,91 @@ func TestSpaceGuard(t *testing.T) {
 	s := Space{Root: root, PoolBytes: 0, MaxFill: 0.000001}
 	if ok, _, err := s.Allow(1 << 40); err != nil || ok {
 		t.Fatalf("1 TiB allowed on a nearly full budget: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestSourceLanes(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		t.Run(fmt.Sprint(same), func(t *testing.T) {
+			w, st := newWorker(t, t.TempDir())
+			started := make(chan string, 4)
+			release := make(chan struct{})
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				started <- r.URL.Path
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				io.WriteString(rw, r.URL.Path)
+			}))
+			defer srv.Close()
+			makePick := func(source, name string) *store.Pick {
+				return sourcePick(t, st, source, "org/"+source, strings.Repeat("a", 40), []store.RevFile{{Path: "a.bin", SHA256: sum([]byte(name)), Size: int64(len(name)), URL: srv.URL + name}})
+			}
+			a := makePick("hf", "/first")
+			name := "/second"
+			if same {
+				name = "/first"
+			}
+			b := makePick("civitai", name)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { defer close(done); w.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			deadline := time.After(10 * time.Second)
+			for _, p := range []*store.Pick{a, b} {
+				for !w.Running(p.ID) {
+					select {
+					case <-deadline:
+						t.Fatal("lanes did not overlap")
+					case <-time.After(time.Millisecond * 10):
+					}
+				}
+			}
+			want := 2
+			if same {
+				want = 1
+			}
+			for range want {
+				select {
+				case <-started:
+				case <-deadline:
+					t.Fatal("requests did not overlap")
+				}
+			}
+			close(release)
+			for _, p := range []*store.Pick{a, b} {
+				for w.Running(p.ID) {
+					select {
+					case <-deadline:
+						t.Fatal("stalled")
+					case <-time.After(time.Millisecond * 10):
+					}
+				}
+				got, err := st.GetPick(ctx, p.ID)
+				if err != nil || got.Status != "done" {
+					t.Fatalf("%+v %v", got, err)
+				}
+			}
+			if int(requests.Load()) != want {
+				t.Fatal(requests.Load())
+			}
+		})
+	}
+}
+func TestSpaceReservations(t *testing.T) {
+	w, _ := newWorker(t, t.TempDir())
+	u, err := w.Space.Usage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.reserve("a", u.Room*3/4); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.reserve("b", u.Room/2); !errors.Is(err, errNoSpace) {
+		t.Fatal(err)
 	}
 }

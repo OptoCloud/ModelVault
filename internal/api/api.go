@@ -190,6 +190,17 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
+	running := map[string]int64{}
+	picks, err := s.Store.ListPicks(r.Context())
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	for _, p := range picks {
+		if p.Status == "running" {
+			running[p.Source] = p.ID
+		}
+	}
 	pending, _ := s.Store.PendingBytes(r.Context(), 0)
 	targets, err := s.Store.Targets(r.Context())
 	if err != nil {
@@ -197,7 +208,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"user": user(r), "space": u, "pending_bytes": pending, "targets": targets,
+		"user": user(r), "space": u, "running": running, "pending_bytes": pending, "targets": targets,
 		"kinds": Kinds, "hf_token": s.HF.Token != "", "civitai_token": s.Civitai.Token != "",
 		"labs": catalog.Labs, "quantizers": catalog.Quantizers, "version": s.Version,
 	})

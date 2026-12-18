@@ -294,7 +294,7 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 	}
 	var lineage []catalog.Lineage
 	seen := map[string]bool{}
-	var queued []int64
+	queued := map[string][]int64{}
 	for _, p := range picks {
 		files, err := s.Store.PickFiles(ctx, p.ID)
 		if err != nil {
@@ -316,12 +316,14 @@ func (s *Server) listContext(ctx context.Context, picks []*store.Pick) (listCont
 			lc.repos[strings.ToLower(p.Repo)] = true
 		}
 		if p.Status == "queued" {
-			queued = append(queued, p.ID)
+			queued[p.Source] = append(queued[p.Source], p.ID)
 		}
 	}
-	slices.Sort(queued) // the worker takes the lowest id first
-	for i, id := range queued {
-		lc.pos[id] = i + 1
+	for _, ids := range queued {
+		slices.Sort(ids)
+		for i, id := range ids {
+			lc.pos[id] = i + 1
+		}
 	}
 	lc.groups = catalog.Groups(lineage)
 	return lc, nil
