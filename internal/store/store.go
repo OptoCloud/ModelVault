@@ -377,7 +377,9 @@ func (s *Store) SaveRevision(ctx context.Context, in RevisionInput) (int64, erro
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO revision_file (revision_id, path, size, sha256, git_oid, url, format_id)
-		  VALUES (?,?,?,?,?,?,?) ON CONFLICT(revision_id, path) DO UPDATE SET url=excluded.url`,
+		  VALUES (?,?,?,?,?,?,?) ON CONFLICT(revision_id, path) DO UPDATE SET url=excluded.url,
+          sha256=CASE WHEN revision_file.sha256='' THEN excluded.sha256 ELSE revision_file.sha256 END,
+          git_oid=CASE WHEN excluded.sha256<>'' THEN '' ELSE revision_file.git_oid END`,
 			revID, f.Path, f.Size, strings.ToLower(f.SHA256), f.GitOID, f.URL, fid); err != nil {
 			return 0, err
 		}

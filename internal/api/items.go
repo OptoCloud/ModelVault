@@ -436,6 +436,21 @@ func (s *Server) itemAction(w http.ResponseWriter, r *http.Request) {
 			err = fmt.Errorf("item is %s", p.Status)
 		}
 	case "retry":
+		// Old gated picks may have saved an LFS pointer as a Git blob.
+		if p.Source == "hf" && p.Gated && slices.ContainsFunc(p.Files, func(f store.PickFile) bool { return f.Status != "done" && f.GitOID != "" }) {
+			var rev *hfRevision
+			rev, err = s.resolveHF(ctx, p.RepoType, p.Repo, p.Revision)
+			if err != nil {
+				break
+			}
+			if rev.info.SHA != p.Revision {
+				err = errors.New("upstream changed pinned revision")
+				break
+			}
+			if _, err = s.Store.SaveRevision(ctx, rev.in); err != nil {
+				break
+			}
+		}
 		if err = s.Store.Requeue(ctx, p.ID); err == nil {
 			s.Worker.Wake()
 		}

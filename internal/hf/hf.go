@@ -150,8 +150,15 @@ func (c *Client) Tree(ctx context.Context, repoType, repo, sha string) ([]File, 
 				continue
 			}
 			f := File{Path: e.Path, Size: e.Size}
-			if e.LFS != nil && hex64.MatchString(e.LFS.OID) {
-				f.SHA256 = e.LFS.OID
+			if e.LFS != nil {
+				// Git identifies the pointer here, never the bytes served by resolve.
+				f.SHA256 = strings.ToLower(e.LFS.OID)
+				if !hex64.MatchString(f.SHA256) {
+					f.SHA256, err = c.linkedHash(ctx, c.ResolveURL(repoType, repo, sha, e.Path))
+					if err != nil {
+						return nil, fmt.Errorf("%s: %w", e.Path, err)
+					}
+				}
 				f.Size = e.LFS.Size
 			} else if hex40.MatchString(e.OID) {
 				f.GitOID = e.OID
@@ -163,6 +170,33 @@ func (c *Client) Tree(ctx context.Context, repoType, repo, sha string) ([]File, 
 		next = nextLink(h.Get("Link"), c.Endpoint)
 	}
 	return files, nil
+}
+
+func (c *Client) linkedHash(ctx context.Context, u string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	if err != nil {
+		return "", err
+	}
+	c.Auth(req)
+	// The Hub publishes the digest on the redirect, before the CDN request.
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 401 || res.StatusCode == 403 {
+		return "", ErrGated
+	}
+	hash := strings.ToLower(res.Header.Get("X-Linked-Etag"))
+	if len(hash) == 66 && hash[0] == '"' && hash[65] == '"' {
+		hash = hash[1:65]
+	}
+	if (res.StatusCode == 200 || res.StatusCode == 302 || res.StatusCode == 307 || res.StatusCode == 301 || res.StatusCode == 308) && hex64.MatchString(hash) {
+		return hash, nil
+	}
+	return "", fmt.Errorf("hub published no usable LFS hash (%s)", res.Status)
 }
 
 // ResolveURL is where a file's bytes are served for a pinned commit.
