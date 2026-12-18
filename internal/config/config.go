@@ -11,6 +11,7 @@ import (
 )
 
 type Config struct {
+	Mirror         bool
 	Addr           string
 	Root           string // archive root; every item lives below it
 	DB             string
@@ -27,6 +28,7 @@ type Config struct {
 
 func Load() (*Config, error) {
 	c := &Config{
+		Mirror:     os.Getenv("MODELVAULT_MIRROR") == "1",
 		Addr:       env("MODELVAULT_ADDR", ":8080"),
 		Root:       env("MODELVAULT_ROOT", "/srv/ai"),
 		DB:         env("MODELVAULT_DB", "/var/lib/modelvault/modelvault.db"),

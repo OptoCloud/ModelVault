@@ -72,6 +72,9 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/targets", s.saveTarget)
 	api.HandleFunc("POST /api/targets/{id}/delete", s.deleteTarget)
 	mux.Handle("/api/", s.auth(api))
+	if s.Cfg.Mirror {
+		mux.Handle("/mirror/", s.auth(http.StripPrefix("/mirror", s.mirror())))
+	}
 	mux.Handle("/", s.auth(s.static()))
 	return securityHeaders(mux)
 }
