@@ -1,0 +1,22 @@
+name: Notify Hosts
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      vars.HOSTS_REPOSITORY != '' &&
+      !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Request a deployment check
+        env:
+          GH_TOKEN: ${{ secrets.HOSTS_DISPATCH_TOKEN }}
+          TARGET: ${{ vars.HOSTS_REPOSITORY }}
+        run: |
+          gh api --method POST "repos/$TARGET/dispatches" \
+            -f event_type=deployment-source -f 'client_payload[source]=modelvault'
